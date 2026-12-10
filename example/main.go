@@ -2,51 +2,57 @@ package main
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"time"
 
 	mb "example.com/messagebus"
-	"example.com/messagebus/memory"
 )
 
-const userGet = "rpc.user.get.v1"
-const orderCreated = "event.order.created.v1"
+// Contract declarations (in a real modular monolith, put these in a shared contracts/events package).
+var (
+	UserGet      = mb.NewEndpoint[UserGetRequest, UserGetResponse]("rpc.user.get.v1")
+	OrderCreated = mb.NewTopic[OrderCreatedEvent]("event.order.created.v1")
+)
+
+var ErrUserNotFound = errors.New("user not found")
 
 type UserGetRequest struct {
-	ID int64 `json:"id"`
-}
-type UserGetResponse struct {
-	Code string `json:"code"`
-	Name string `json:"name,omitempty"`
+	ID int64
 }
 
-// The module sees only the public bus interface.
-func registerUser(ctx context.Context, b mb.Bus) (mb.Subscription, error) {
-	return b.QueueSubscribe(ctx, userGet, "user-service", func(ctx context.Context, m *mb.Message) {
-		var req UserGetRequest
-		resp := UserGetResponse{Code: "INVALID_ARGUMENT"}
-		if json.Unmarshal(m.Data, &req) == nil && req.ID > 0 {
-			resp = UserGetResponse{Code: "OK", Name: fmt.Sprintf("user-%d", req.ID)}
+type UserGetResponse struct {
+	ID   int64
+	Name string
+}
+
+type OrderCreatedEvent struct {
+	OrderID int64
+	UserID  int64
+}
+
+func registerUserModule(ctx context.Context, b *mb.Bus) (*mb.Subscription, error) {
+	return UserGet.Serve(ctx, b, func(ctx context.Context, req UserGetRequest) (UserGetResponse, error) {
+		if req.ID <= 0 {
+			return UserGetResponse{}, ErrUserNotFound
 		}
-		data, e := json.Marshal(resp)
-		if e != nil {
-			log.Print(e)
-			return
-		}
-		if e = mb.Respond(ctx, b, m, data); e != nil {
-			log.Print(e)
-		}
+		return UserGetResponse{ID: req.ID, Name: fmt.Sprintf("user-%d", req.ID)}, nil
 	})
 }
+
 func main() {
 	if e := run(); e != nil {
 		log.Fatal(e)
 	}
 }
+
 func run() error {
-	b, e := memory.New(memory.Options{})
+	b, e := mb.New(mb.Options{
+		OnPanic: func(p mb.PanicInfo) {
+			log.Printf("panic subject=%s queue=%s err=%v\n%s", p.Subject, p.Queue, p.Value, p.Stack)
+		},
+	})
 	if e != nil {
 		return e
 	}
@@ -57,40 +63,38 @@ func run() error {
 			log.Print(e)
 		}
 	}()
+
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	if _, e = registerUser(ctx, b); e != nil {
+
+	if _, e = registerUserModule(ctx, b); e != nil {
 		return e
 	}
-	event := make(chan string, 1)
-	if _, e = b.Subscribe(ctx, orderCreated, func(_ context.Context, m *mb.Message) { event <- string(m.Data) }); e != nil {
+
+	eventCh := make(chan OrderCreatedEvent, 1)
+	if _, e = OrderCreated.Subscribe(ctx, b, func(_ context.Context, evt OrderCreatedEvent) {
+		eventCh <- evt
+	}); e != nil {
 		return e
 	}
-	data, e := json.Marshal(UserGetRequest{ID: 1001})
+
+	user, e := UserGet.Call(ctx, b, UserGetRequest{ID: 1001})
 	if e != nil {
 		return e
 	}
-	reply, e := b.Request(ctx, &mb.Message{Subject: userGet, Data: data})
-	if e != nil {
+	fmt.Printf("RPC: %+v\n", user)
+
+	if e = OrderCreated.Publish(ctx, b, OrderCreatedEvent{OrderID: 10001, UserID: user.ID}); e != nil {
 		return e
 	}
-	var user UserGetResponse
-	if e = json.Unmarshal(reply.Data, &user); e != nil {
-		return e
-	}
-	if user.Code != "OK" {
-		return fmt.Errorf("user RPC: %s", user.Code)
-	}
-	fmt.Println("RPC:", user.Name)
-	if e = b.Publish(ctx, &mb.Message{Subject: orderCreated, Data: []byte(`{"order_id":10001}`)}); e != nil {
-		return e
-	}
+
 	select {
-	case msg := <-event:
-		fmt.Println("EVENT:", msg)
+	case evt := <-eventCh:
+		fmt.Printf("EVENT: %+v\n", evt)
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+
 	fmt.Printf("Stats: %+v\n", b.Stats())
 	return nil
 }
