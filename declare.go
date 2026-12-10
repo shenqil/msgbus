@@ -1,4 +1,4 @@
-package messagebus
+package msgbus
 
 import (
 	"fmt"
@@ -32,10 +32,10 @@ var declared sync.Map // subject -> declaration
 // declaration panics, so mismatches surface at program start-up.
 func declare(subject string, d declaration) {
 	if !validSubject(subject) {
-		panic(fmt.Sprintf("messagebus: invalid subject %q", subject))
+		panic(fmt.Sprintf("msgbus: invalid subject %q", subject))
 	}
 	if prev, loaded := declared.LoadOrStore(subject, d); loaded && prev.(declaration) != d {
-		panic(fmt.Sprintf("messagebus: subject %q already declared as %v, cannot redeclare as %v", subject, prev, d))
+		panic(fmt.Sprintf("msgbus: subject %q already declared as %v, cannot redeclare as %v", subject, prev, d))
 	}
 }
 

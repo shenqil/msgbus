@@ -7,13 +7,13 @@ import (
 	"log"
 	"time"
 
-	mb "example.com/messagebus"
+	"github.com/shenqil/msgbus"
 )
 
 // Contract declarations (in a real modular monolith, put these in a shared contracts/events package).
 var (
-	UserGet      = mb.NewEndpoint[UserGetRequest, UserGetResponse]("rpc.user.get.v1")
-	OrderCreated = mb.NewTopic[OrderCreatedEvent]("event.order.created.v1")
+	UserGet      = msgbus.NewEndpoint[UserGetRequest, UserGetResponse]("rpc.user.get.v1")
+	OrderCreated = msgbus.NewTopic[OrderCreatedEvent]("event.order.created.v1")
 )
 
 var ErrUserNotFound = errors.New("user not found")
@@ -32,7 +32,7 @@ type OrderCreatedEvent struct {
 	UserID  int64
 }
 
-func registerUserModule(ctx context.Context, b *mb.Bus) (*mb.Subscription, error) {
+func registerUserModule(ctx context.Context, b *msgbus.Bus) (*msgbus.Subscription, error) {
 	return UserGet.Serve(ctx, b, func(ctx context.Context, req UserGetRequest) (UserGetResponse, error) {
 		if req.ID <= 0 {
 			return UserGetResponse{}, ErrUserNotFound
@@ -48,8 +48,8 @@ func main() {
 }
 
 func run() error {
-	b, e := mb.New(mb.Options{
-		OnPanic: func(p mb.PanicInfo) {
+	b, e := msgbus.New(msgbus.Options{
+		OnPanic: func(p msgbus.PanicInfo) {
 			log.Printf("panic subject=%s queue=%s err=%v\n%s", p.Subject, p.Queue, p.Value, p.Stack)
 		},
 	})

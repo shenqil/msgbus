@@ -1,4 +1,4 @@
-package messagebus
+package msgbus
 
 import (
 	"context"
@@ -49,7 +49,7 @@ func normalize(o Options) (Options, error) {
 		o.RequestTimeout = d.RequestTimeout
 	}
 	if o.MaxPendingMessages < 1 || o.MaxSubscriptions < 1 || o.MaxPendingRequests < 1 || o.RequestTimeout < 1 {
-		return o, fmt.Errorf("messagebus: options must be positive")
+		return o, fmt.Errorf("msgbus: options must be positive")
 	}
 	return o, nil
 }
@@ -82,51 +82,24 @@ type counters struct {
 	requestOverloaded, replies, lateReplies                  atomic.Uint64
 }
 
+type topicEntry interface {
+	queueGroupCount() int
+}
+
 // Bus routes typed messages between in-process modules. Construct with New;
 // the zero value is not usable.
 type Bus struct {
 	// Lock order: mu -> Subscription.mu. Publish/Call hold mu for reading only.
-	mu      sync.RWMutex // protects state, topics, subs, and wg.Add
-	opts    Options
-	state   State
-	topics  map[string]*topic
-	subs    map[*Subscription]struct{}
-	closing chan struct{}
-	done    chan struct{}
-	wg      sync.WaitGroup
-	stats   counters
-}
-
-type topic struct {
-	normal []*Subscription
-	groups map[string]*queueGroup // Endpoint servers use the "" group
-}
-
-type queueGroup struct {
-	members []*Subscription
-	next    atomic.Uint64
-}
-
-type dispatchResult struct{ matched, accepted int }
-
-// call is the reply rendezvous of one Endpoint.Call. Exactly one server
-// receives it; state arbitrates between that server replying and the caller
-// giving up, so a committed reply is never lost or counted twice.
-type call struct {
-	ctx   context.Context
-	state atomic.Int32 // callPending -> callReplied | callAbandoned
-	reply chan result  // capacity 1
-}
-
-const (
-	callPending int32 = iota
-	callReplied
-	callAbandoned
-)
-
-type result struct {
-	val any
-	err error
+	mu        sync.RWMutex // protects state, topics, endpoints, subs, and wg.Add
+	opts      Options
+	state     State
+	topics    map[string]topicEntry
+	endpoints map[string]any
+	subs      map[*Subscription]struct{}
+	closing   chan struct{}
+	done      chan struct{}
+	wg        sync.WaitGroup
+	stats     counters
 }
 
 func New(o Options) (*Bus, error) {
@@ -135,20 +108,25 @@ func New(o Options) (*Bus, error) {
 		return nil, err
 	}
 	return &Bus{
-		opts:    o,
-		state:   Running,
-		topics:  make(map[string]*topic),
-		subs:    make(map[*Subscription]struct{}),
-		closing: make(chan struct{}),
-		done:    make(chan struct{}),
+		opts:      o,
+		state:     Running,
+		topics:    make(map[string]topicEntry),
+		endpoints: make(map[string]any),
+		subs:      make(map[*Subscription]struct{}),
+		closing:   make(chan struct{}),
+		done:      make(chan struct{}),
 	}, nil
 }
 
 func (b *Bus) Stats() Stats {
 	b.mu.RLock()
-	s := Stats{State: b.state, Subjects: len(b.topics), Subscriptions: len(b.subs)}
+	s := Stats{
+		State:         b.state,
+		Subjects:      len(b.topics) + len(b.endpoints),
+		Subscriptions: len(b.subs),
+	}
 	for _, t := range b.topics {
-		s.QueueGroups += len(t.groups)
+		s.QueueGroups += t.queueGroupCount()
 	}
 	b.mu.RUnlock()
 	c := &b.stats
@@ -183,16 +161,24 @@ func (b *Bus) Close(ctx context.Context) error {
 	if b.state == Running {
 		b.state = Closing
 		close(b.closing)
+		idle := len(b.subs) == 0 && b.stats.workers.Load() == 0
 		for s := range b.subs {
 			b.unsubscribeLocked(s)
 		}
-		go func() {
+		if idle {
+			// Safe under b.mu: finishWorker never acquires b.mu after workers hits 0.
 			b.wg.Wait()
-			b.mu.Lock()
 			b.state = Closed
 			close(b.done)
-			b.mu.Unlock()
-		}()
+		} else {
+			go func() {
+				b.wg.Wait()
+				b.mu.Lock()
+				b.state = Closed
+				close(b.done)
+				b.mu.Unlock()
+			}()
+		}
 	}
 	b.mu.Unlock()
 	select {
@@ -208,134 +194,15 @@ func (b *Bus) Close(ctx context.Context) error {
 	}
 }
 
-func (b *Bus) publish(ctx context.Context, subject string, payload any) error {
-	if subject == "" {
-		return ErrInvalidSubject
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	b.mu.RLock()
-	if b.state != Running {
-		b.mu.RUnlock()
-		return ErrClosed
-	}
-	if err := ctx.Err(); err != nil {
-		b.mu.RUnlock()
-		return err
-	}
-	b.stats.published.Add(1)
-	b.dispatchRLocked(subject, delivery{payload: payload})
-	b.mu.RUnlock()
-	return nil
-}
-
-func (b *Bus) call(ctx context.Context, subject string, payload any) (any, error) {
-	if subject == "" {
-		return nil, ErrInvalidSubject
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if _, ok := ctx.Deadline(); !ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, b.opts.RequestTimeout)
-		defer cancel()
-	}
-
-	b.mu.RLock()
-	if b.state != Running {
-		b.mu.RUnlock()
-		return nil, ErrClosed
-	}
-	if err := ctx.Err(); err != nil {
-		b.mu.RUnlock()
-		return nil, err
-	}
-	b.stats.requests.Add(1)
-	if b.stats.pendingRequests.Add(1) > int64(b.opts.MaxPendingRequests) {
-		b.stats.pendingRequests.Add(-1)
-		b.mu.RUnlock()
-		b.stats.requestOverloaded.Add(1)
-		return nil, ErrOverloaded
-	}
-	defer b.stats.pendingRequests.Add(-1)
-	c := &call{ctx: ctx, reply: make(chan result, 1)}
-	r := b.dispatchRLocked(subject, delivery{payload: payload, call: c})
-	b.mu.RUnlock()
-
-	switch {
-	case r.matched == 0:
-		b.stats.noResponders.Add(1)
-		return nil, ErrNoResponders
-	case r.accepted == 0:
-		b.stats.requestOverloaded.Add(1)
-		return nil, ErrOverloaded
-	}
-
-	select {
-	case res := <-c.reply:
-		return res.val, res.err
-	case <-ctx.Done():
-	case <-b.closing:
-	}
-	if !c.state.CompareAndSwap(callPending, callAbandoned) {
-		// The server committed a reply first; it is being sent right now.
-		res := <-c.reply
-		return res.val, res.err
-	}
-	if err := ctx.Err(); err != nil {
-		if err == context.DeadlineExceeded {
-			b.stats.requestTimeouts.Add(1)
-		} else {
-			b.stats.requestCanceled.Add(1)
+func (b *Bus) tryAcquireRequest() bool {
+	limit := int64(b.opts.MaxPendingRequests)
+	for {
+		cur := b.stats.pendingRequests.Load()
+		if cur >= limit {
+			return false
 		}
-		return nil, err
-	}
-	return nil, ErrClosed
-}
-
-// reply hands the server's result to the caller unless the caller already gave up.
-func (b *Bus) reply(c *call, r result) {
-	if !c.state.CompareAndSwap(callPending, callReplied) {
-		b.stats.lateReplies.Add(1)
-		return
-	}
-	c.reply <- r
-	b.stats.replies.Add(1)
-}
-
-func (b *Bus) dispatchRLocked(subject string, d delivery) (r dispatchResult) {
-	t := b.topics[subject]
-	if t == nil {
-		return
-	}
-	for _, s := range t.normal {
-		r.matched++
-		if b.enqueue(s, d) {
-			r.accepted++
-		} else {
-			b.stats.dropped.Add(1)
+		if b.stats.pendingRequests.CompareAndSwap(cur, cur+1) {
+			return true
 		}
 	}
-	for _, g := range t.groups {
-		n := len(g.members)
-		if n == 0 {
-			continue
-		}
-		r.matched++
-		start := int((g.next.Add(1) - 1) % uint64(n))
-		ok := false
-		for i := 0; i < n; i++ {
-			if b.enqueue(g.members[(start+i)%n], d) {
-				ok = true
-				r.accepted++
-				break
-			}
-		}
-		if !ok {
-			b.stats.dropped.Add(1)
-		}
-	}
-	return
 }
