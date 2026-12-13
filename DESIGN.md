@@ -4,19 +4,18 @@
 
 ## 1. 整体结构
 
-进程级单例，每个主题完全独立，有自己的锁。一个主题要么是广播（`NewTopic`），要么是队列（`NewQueue`），声明时固定。
+进程级单例，每个主题完全独立，有自己的锁。一个主题要么是广播（`NewTopic`），要么是队列（`NewQueue`），声明时固定。创建时的 `maxLen` 限制等待中的消息数，0 表示无上限。
 
 ```mermaid
 flowchart LR
-    P1([Publisher]) -->|"Publish: 追加后立即返回"| TA
+    P1([Publisher]) -->|"Publish: 入队后立即返回"| TA
     P2([Publisher]) -->|"Publish: 立即返回"| TB
 
     subgraph TA["Topic order.created (广播, 独立锁)"]
         direction TB
-        LOG["广播日志<br/>(一份, 所有订阅者共享)"]
-        LOG -. "水位 A" .-> A["订阅者 A<br/>goroutine"]
-        LOG -. "水位 B" .-> B["订阅者 B<br/>goroutine"]
-        LOG -. "水位 C" .-> C["订阅者 C<br/>goroutine"]
+        A["订阅者 A<br/>自己的队列 + goroutine"]
+        B["订阅者 B<br/>自己的队列 + goroutine"]
+        C["订阅者 C<br/>自己的队列 + goroutine"]
     end
 
     subgraph TB["Queue task.email (队列, 独立锁)"]
@@ -27,16 +26,22 @@ flowchart LR
     end
 ```
 
-## 2. 广播：日志加水位
+## 2. 广播：每个订阅者一个队列
 
 ```mermaid
 flowchart TD
     Pub([Publish v]) --> Lock["持主题锁"]
-    Lock --> Has{"有广播订阅者?"}
+    Lock --> Has{"有订阅者?"}
     Has -- 否 --> Disc["丢弃, Discarded+1"]
-    Has -- 是 --> Push["v 追加到日志末尾"]
-    Push --> Wake["唤醒处于空闲的订阅者"]
-    Wake --> Ret(["解锁并返回"])
+    Has -- 是 --> Each["遍历每个订阅者"]
+    Each --> Full{"maxLen > 0 且<br/>该订阅者队列已满?"}
+    Full -- 是 --> Drop["只对它丢弃, Dropped+1"]
+    Full -- 否 --> Push["v 追加到它的队列"]
+    Push --> Wake["若它空闲则唤醒"]
+    Drop --> Next{"还有订阅者?"}
+    Wake --> Next
+    Next -- 是 --> Each
+    Next -- 否 --> Ret(["解锁并返回"])
 ```
 
 订阅者循环（每个订阅者一个 goroutine）：
@@ -46,10 +51,9 @@ flowchart TD
     S([开始]) --> L["持锁"]
     L --> R{"已退订?"}
     R -- 是 --> X([退出])
-    R -- 否 --> Q{"水位 < 日志末尾?"}
-    Q -- 是 --> T["取走 log[水位], 水位+1"]
-    T --> Trim["若取走的是最旧一条: 释放所有人都已取走的前缀"]
-    Trim --> U["解锁"] --> H["执行 Handler (锁外)"] --> L
+    R -- 否 --> Q{"自己的队列非空?"}
+    Q -- 是 --> T["队首出队"]
+    T --> U["解锁"] --> H["执行 Handler (锁外)"] --> L
     Q -- 否 --> I["标记空闲, 解锁, 等待唤醒"] --> L
 ```
 
@@ -70,7 +74,7 @@ gantt
     消费 50 条 :crit, c1, 0, 2500
 ```
 
-日志只保留最慢订阅者（C）尚未取走的部分，C 追平后全部释放。
+积压只存在于 C 自己的队列里。若设了 `maxLen`，C 的队列满后只丢 C 的新消息，A 和 B 不受影响。
 
 ## 3. 队列：随机空闲，全忙则排队
 
@@ -82,9 +86,12 @@ flowchart TD
     Has -- 是 --> Idle{"有空闲消费者?"}
     Idle -- 是 --> Pick["随机选 1 个空闲消费者, 从空闲表移除"]
     Pick --> Hand["v 放入它的交接槽, 唤醒它"]
-    Idle -- 否 --> Pend["v 追加到待处理队列"]
+    Idle -- 否 --> Full{"maxLen > 0 且<br/>待处理队列已满?"}
+    Full -- 是 --> Drop["丢弃, Dropped+1"]
+    Full -- 否 --> Pend["v 追加到待处理队列"]
     Hand --> Ret(["解锁并返回"])
     Pend --> Ret
+    Drop --> Ret
     Disc --> Ret
 ```
 
@@ -104,16 +111,16 @@ flowchart TD
     Run --> U["解锁, 执行 Handler (锁外)"] --> L
 ```
 
-不变量：待处理队列非空时，空闲表一定为空。
+不变量：待处理队列非空时，空闲表一定为空。有空闲消费者时一定接收，`maxLen` 只限制必须等待的消息。
 
 ## 4. 主题隔离
 
 ```mermaid
 flowchart LR
     subgraph A["Topic A"]
-        MA["mu"] --- SA["日志 / 订阅者"]
+        MA["mu"] --- SA["各订阅者的队列"]
     end
-    subgraph B["Topic B"]
+    subgraph B["Queue B"]
         MB["mu"] --- SB["待处理队列 / 消费者"]
     end
     PA([Publish A]) --> MA
@@ -121,7 +128,7 @@ flowchart LR
 ```
 
 - `Topic[T]` 和 `Queue[T]` 直接持有自己的状态指针，Publish 不经过任何全局表或全局锁。
-- 锁只在 O(1) 或 O(订阅者数) 的更新期间持有，不在 Handler 执行期间持有。
+- 锁只在 O(订阅者数) 的入队和标志位更新期间持有，不在 Handler 执行期间持有。
 
 ## 5. 订阅者生命周期
 
@@ -138,18 +145,18 @@ stateDiagram-v2
 
 | 类型 | 处理 |
 | --- | --- |
-| 广播订阅者 | 丢弃它尚未取走的积压，重新计算日志可释放的前缀 |
-| 队列消费者 | 已分配但未开始的消息重新分发给其他消费者；待处理队列留给其他消费者 |
+| 广播订阅者 | 丢弃它自己队列里尚未取走的积压，内存立即释放 |
+| 队列消费者 | 已分配但未开始的消息重新分发给其他消费者（队列已满则丢弃）；待处理队列留给其他消费者 |
 | 最后一个队列消费者 | 待处理队列整体丢弃 |
 
 ## 6. 约束对照
 
 | 要求 | 实现 |
 | --- | --- |
-| Push 立即返回 | 只做追加和唤醒，不执行 Handler |
-| 消息不丢 | 日志和待处理队列无上限 |
-| 每个订阅者记录自己的水位 | `bsub.next` |
-| 全部消费后移除 | `trimLocked` 释放最小水位之前的消息 |
+| Push 立即返回 | 只做入队和唤醒，不执行 Handler |
+| 队列长度可配，超出丢弃，0 为无限 | `maxLen`：广播按订阅者，队列按整个队列 |
+| 广播订阅者互不影响 | 每个订阅者独立队列，满了只丢自己的 |
+| 内存有界（`maxLen > 0`） | 订阅者数 × `maxLen`，队列为 `maxLen` |
 | 队列随机空闲 | `rand.IntN(len(idle))` |
 | 全忙则存起来 | `queueState.pending` |
 | 主题互不阻塞 | 每个主题独立锁，无全局状态 |

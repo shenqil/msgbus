@@ -19,29 +19,39 @@ const (
 type snapshotter interface{ snapshot() TopicStats }
 
 // entry is the process-wide record of a declared subject: its mode, payload
-// type, and the single state shared by every declaration of that subject.
+// type, queue limit, and the single state shared by every declaration of it.
 type entry struct {
-	kind  kind
-	typ   reflect.Type
-	state snapshotter
+	kind   kind
+	typ    reflect.Type
+	maxLen int
+	state  snapshotter
 }
 
-// declare binds subject to one mode and one payload type for the whole
-// process and returns the shared state. Re-declaring identically returns the
-// existing state; a conflicting declaration panics, so mismatches surface at
-// program start-up.
-func declare[T any, S snapshotter](subject string, k kind, fresh S) S {
+// checkDeclaration panics on an invalid subject or a negative maxLen.
+func checkDeclaration(subject string, maxLen int) {
 	if !validSubject(subject) {
 		panic(fmt.Sprintf("msgbus: invalid subject %q", subject))
 	}
+	if maxLen < 0 {
+		panic(fmt.Sprintf("msgbus: subject %q: maxLen must be >= 0, got %d", subject, maxLen))
+	}
+}
+
+// declare binds subject to one mode, one payload type and one queue limit for
+// the whole process and returns the shared state. Re-declaring identically
+// returns the existing state; a conflicting declaration panics, so mismatches
+// surface at program start-up.
+func declare[T any, S snapshotter](subject string, k kind, maxLen int, fresh S) S {
+	checkDeclaration(subject, maxLen)
 	typ := reflect.TypeFor[T]()
-	actual, loaded := registry.LoadOrStore(subject, entry{kind: k, typ: typ, state: fresh})
+	actual, loaded := registry.LoadOrStore(subject, entry{kind: k, typ: typ, maxLen: maxLen, state: fresh})
 	if !loaded {
 		return fresh
 	}
 	prev := actual.(entry)
-	if prev.kind != k || prev.typ != typ {
-		panic(fmt.Sprintf("msgbus: subject %q already declared as %s[%v], cannot redeclare as %s[%v]", subject, prev.kind, prev.typ, k, typ))
+	if prev.kind != k || prev.typ != typ || prev.maxLen != maxLen {
+		panic(fmt.Sprintf("msgbus: subject %q already declared as %s[%v] maxLen=%d, cannot redeclare as %s[%v] maxLen=%d",
+			subject, prev.kind, prev.typ, prev.maxLen, k, typ, maxLen))
 	}
 	return prev.state.(S)
 }

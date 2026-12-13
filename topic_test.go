@@ -72,29 +72,43 @@ func must(t *testing.T) func(*Subscription, error) *Subscription {
 
 func TestDeclareValidationAndConflicts(t *testing.T) {
 	for _, bad := range []string{"", ".", ".a", "a.", "a..b", "a.*", "a b", strings.Repeat("a", MaxSubjectLength+1)} {
-		assertPanics(t, func() { NewTopic[int](bad) })
+		assertPanics(t, func() { NewTopic[int](bad, 0) })
 	}
 	name := subj("declare")
-	t1 := NewTopic[int](name)
-	t2 := NewTopic[int](name)
+	t1 := NewTopic[int](name, 0)
+	t2 := NewTopic[int](name, 0)
 	if t1.Subject() != name || t1.st != t2.st {
 		t.Fatal("identical redeclaration must return the same topic")
 	}
-	assertPanics(t, func() { NewTopic[string](name) }) // other payload type
-	assertPanics(t, func() { NewQueue[int](name) })    // a subject is a Topic or a Queue, never both
+	assertPanics(t, func() { NewTopic[string](name, 0) }) // other payload type
+	assertPanics(t, func() { NewQueue[int](name, 0) })    // a subject is a Topic or a Queue, never both
 	qname := subj("declare.queue")
-	q1 := NewQueue[int](qname)
-	if q2 := NewQueue[int](qname); q1.st != q2.st || q1.Subject() != qname {
+	q1 := NewQueue[int](qname, 0)
+	if q2 := NewQueue[int](qname, 0); q1.st != q2.st || q1.Subject() != qname {
 		t.Fatal("identical queue redeclaration must return the same queue")
 	}
-	assertPanics(t, func() { NewTopic[int](qname) })
-	assertPanics(t, func() { NewQueue[string](qname) })
+	assertPanics(t, func() { NewTopic[int](qname, 0) })
+	assertPanics(t, func() { NewQueue[string](qname, 0) })
 	for _, bad := range []string{"", "a..b", "a b"} {
-		assertPanics(t, func() { NewQueue[int](bad) })
+		assertPanics(t, func() { NewQueue[int](bad, 0) })
+	}
+	// maxLen is part of the declaration.
+	lname := subj("declare.maxlen")
+	_ = NewTopic[int](lname, 5)
+	_ = NewTopic[int](lname, 5)
+	assertPanics(t, func() { NewTopic[int](lname, 6) })
+	assertPanics(t, func() { NewTopic[int](lname, 0) })
+	qlname := subj("declare.qmaxlen")
+	_ = NewQueue[int](qlname, 5)
+	assertPanics(t, func() { NewQueue[int](qlname, 6) })
+	assertPanics(t, func() { NewTopic[int](subj("declare.neg"), -1) })
+	assertPanics(t, func() { NewQueue[int](subj("declare.qneg"), -1) })
+	if NewTopic[int](lname, 5).Stats().MaxLen != 5 || NewQueue[int](qlname, 5).Stats().MaxLen != 5 {
+		t.Fatal("MaxLen not reported")
 	}
 	slice := subj("declare.slice")
-	_ = NewTopic[[]byte](slice)
-	_ = NewTopic[[]byte](slice) // non-comparable payload types are fine
+	_ = NewTopic[[]byte](slice, 0)
+	_ = NewTopic[[]byte](slice, 0) // non-comparable payload types are fine
 }
 
 func TestZeroValueAndValidation(t *testing.T) {
@@ -121,49 +135,55 @@ func TestZeroValueAndValidation(t *testing.T) {
 	if st := zq.Stats(); st.Subject != "" {
 		t.Fatalf("got %+v", st)
 	}
-	if _, err := NewTopic[int](subj("valid")).Subscribe(nil); !errors.Is(err, ErrInvalidHandler) {
+	if _, err := NewTopic[int](subj("valid"), 0).Subscribe(nil); !errors.Is(err, ErrInvalidHandler) {
 		t.Fatalf("got %v", err)
 	}
-	if _, err := NewQueue[int](subj("validq")).Subscribe(nil); !errors.Is(err, ErrInvalidHandler) {
+	if _, err := NewQueue[int](subj("validq"), 0).Subscribe(nil); !errors.Is(err, ErrInvalidHandler) {
 		t.Fatalf("got %v", err)
 	}
 }
 
 func TestRing(t *testing.T) {
 	var r ring[int]
-	next := 0
-	want := 0
+	next, want := 0, 0
+	pop := func() {
+		if got := r.pop(); got != want {
+			t.Fatalf("pop = %d, want %d", got, want)
+		}
+		want++
+	}
 	for round := 0; round < 50; round++ {
 		for i := 0; i < 100+round*7; i++ {
 			r.push(next)
 			next++
 		}
 		for i := 0; i < 80+round*7 && r.n > 0; i++ {
-			if got := r.pop(); got != want {
-				t.Fatalf("pop = %d, want %d", got, want)
-			}
-			want++
-		}
-		if r.n > 0 && r.at(r.base) != want {
-			t.Fatalf("at(base) = %d, want %d", r.at(r.base), want)
+			pop()
 		}
 	}
-	r.drop(r.n / 2)
-	if r.n > 0 && r.at(r.base) != int(r.base) {
-		t.Fatalf("base/value mismatch after drop")
+	for r.n > 0 {
+		pop()
 	}
-	r.drop(r.n)
-	if r.n != 0 || r.end() != uint64(next) {
-		t.Fatalf("n=%d end=%d next=%d", r.n, r.end(), next)
+	if want != next {
+		t.Fatalf("popped %d of %d", want, next)
 	}
-	if len(r.buf) > 4*minRing {
+	if len(r.buf) > minRing {
 		t.Fatalf("buffer did not shrink: %d", len(r.buf))
 	}
 }
 
+// lagSum is the number of messages waiting across all broadcast subscribers.
+func lagSum(st TopicStats) int {
+	n := 0
+	for _, l := range st.Lags {
+		n += l
+	}
+	return n
+}
+
 // Every broadcast subscriber receives every message in order, each at its own pace.
 func TestBroadcastIndependentPaces(t *testing.T) {
-	tp := NewTopic[int](subj("paces"))
+	tp := NewTopic[int](subj("paces"), 0)
 	const N = 50
 	var a, b, c atomic.Int64
 	entered := make(chan struct{}, 1)
@@ -191,12 +211,12 @@ func TestBroadcastIndependentPaces(t *testing.T) {
 
 	// C holds message 0 in flight and has 49 unconsumed; the log keeps exactly those.
 	st := tp.Stats()
-	if st.Retained != N-1 || len(st.Lags) != 3 || st.Lags[0] != 0 || st.Lags[1] != 0 || st.Lags[2] != N-1 {
+	if len(st.Lags) != 3 || st.Lags[0] != 0 || st.Lags[1] != 0 || st.Lags[2] != N-1 {
 		t.Fatalf("unexpected stats %+v", st)
 	}
 	releaseC()
 	waitFor(t, "C to finish", func() bool { return c.Load() == N })
-	waitFor(t, "log to be released", func() bool { return tp.Stats().Retained == 0 })
+	waitFor(t, "queues to drain", func() bool { return lagSum(tp.Stats()) == 0 })
 	if st := tp.Stats(); st.Published != N || st.Discarded != 0 {
 		t.Fatalf("unexpected stats %+v", st)
 	}
@@ -204,7 +224,7 @@ func TestBroadcastIndependentPaces(t *testing.T) {
 
 // Publish never blocks on, and never drops for, a stalled consumer.
 func TestPublishNeverBlocksNorDrops(t *testing.T) {
-	tp := NewTopic[int](subj("noblock"))
+	tp := NewTopic[int](subj("noblock"), 0)
 	const N = 200_000
 	g, release := gate(t)
 	var got atomic.Int64
@@ -230,7 +250,7 @@ func TestPublishNeverBlocksNorDrops(t *testing.T) {
 	if order.Load() {
 		t.Fatal("messages delivered out of order")
 	}
-	if st := tp.Stats(); st.Discarded != 0 {
+	if st := tp.Stats(); st.Discarded != 0 || st.Dropped != 0 {
 		t.Fatalf("messages were dropped: %+v", st)
 	}
 }
@@ -238,7 +258,7 @@ func TestPublishNeverBlocksNorDrops(t *testing.T) {
 type pubMsg struct{ p, seq int }
 
 func TestConcurrentPublishersKeepPerPublisherOrder(t *testing.T) {
-	tp := NewTopic[pubMsg](subj("concurrent"))
+	tp := NewTopic[pubMsg](subj("concurrent"), 0)
 	const P, N, S = 4, 5000, 3
 	var total atomic.Int64
 	var bad atomic.Bool
@@ -270,12 +290,12 @@ func TestConcurrentPublishersKeepPerPublisherOrder(t *testing.T) {
 	if bad.Load() {
 		t.Fatal("per-publisher order violated")
 	}
-	waitFor(t, "log release", func() bool { return tp.Stats().Retained == 0 })
+	waitFor(t, "queues to drain", func() bool { return lagSum(tp.Stats()) == 0 })
 }
 
 // Every message is handled by exactly one consumer.
 func TestQueueExactlyOnce(t *testing.T) {
-	tq := NewQueue[int](subj("queue"))
+	tq := NewQueue[int](subj("queue"), 0)
 	const N = 1000
 	var seen [N]atomic.Int32
 	sub := must(t)
@@ -298,7 +318,7 @@ func TestQueueExactlyOnce(t *testing.T) {
 
 // With every member busy, messages wait in the group; the first member to free up takes them.
 func TestQueueKeepsMessagesWhileAllBusy(t *testing.T) {
-	tp := NewQueue[int](subj("busy"))
+	tp := NewQueue[int](subj("busy"), 0)
 	g, release := gate(t)
 	var entered, done atomic.Int64
 	sub := must(t)
@@ -319,14 +339,14 @@ func TestQueueKeepsMessagesWhileAllBusy(t *testing.T) {
 	}
 	release()
 	waitFor(t, "all handled", func() bool { return done.Load() == 10 })
-	if st := tp.Stats(); st.Discarded != 0 {
+	if st := tp.Stats(); st.Discarded != 0 || st.Dropped != 0 {
 		t.Fatalf("unexpected stats %+v", st)
 	}
 }
 
 // A busy member does not receive messages while another member is idle.
 func TestQueuePrefersIdleMember(t *testing.T) {
-	tp := NewQueue[int](subj("idlepref"))
+	tp := NewQueue[int](subj("idlepref"), 0)
 	g, release := gate(t)
 	stuck := make(chan struct{}, 1)
 	var other atomic.Int64
@@ -353,7 +373,7 @@ func TestQueuePrefersIdleMember(t *testing.T) {
 
 // Messages are spread randomly over idle members.
 func TestQueueRandomIdle(t *testing.T) {
-	tp := NewQueue[int](subj("random"))
+	tp := NewQueue[int](subj("random"), 0)
 	const M, N = 4, 400
 	var counts [M]atomic.Int64
 	var total atomic.Int64
@@ -376,9 +396,9 @@ func TestQueueRandomIdle(t *testing.T) {
 }
 
 func TestNoSubscribersDiscards(t *testing.T) {
-	tp := NewTopic[int](subj("nosub"))
+	tp := NewTopic[int](subj("nosub"), 0)
 	_ = tp.Publish(1)
-	if st := tp.Stats(); st.Published != 1 || st.Discarded != 1 || st.Retained != 0 {
+	if st := tp.Stats(); st.Published != 1 || st.Discarded != 1 || lagSum(st) != 0 {
 		t.Fatalf("unexpected stats %+v", st)
 	}
 	// A late broadcast subscriber gets no history.
@@ -389,7 +409,7 @@ func TestNoSubscribersDiscards(t *testing.T) {
 		t.Fatalf("got %d, want only later messages", v)
 	}
 	// Same for a queue with no members.
-	tq := NewQueue[int](subj("noqueue"))
+	tq := NewQueue[int](subj("noqueue"), 0)
 	_ = tq.Publish(1)
 	qgot := make(chan int, 10)
 	must(t)(tq.Subscribe(func(_ context.Context, v int) { qgot <- v }))
@@ -400,7 +420,7 @@ func TestNoSubscribersDiscards(t *testing.T) {
 }
 
 func TestUnsubscribeDiscardsBacklogAndReleasesLog(t *testing.T) {
-	tp := NewTopic[int](subj("unsub"))
+	tp := NewTopic[int](subj("unsub"), 0)
 	g, release := gate(t)
 	entered := make(chan struct{}, 1)
 	var handled atomic.Int64
@@ -415,7 +435,7 @@ func TestUnsubscribeDiscardsBacklogAndReleasesLog(t *testing.T) {
 	take(t, entered)
 	s.Unsubscribe()
 	s.Unsubscribe() // idempotent
-	if st := tp.Stats(); st.Subscribers != 0 || st.Retained != 0 || st.Discarded != 9 {
+	if st := tp.Stats(); st.Subscribers != 0 || st.Discarded != 9 {
 		t.Fatalf("unexpected stats %+v", st)
 	}
 	release()
@@ -427,7 +447,7 @@ func TestUnsubscribeDiscardsBacklogAndReleasesLog(t *testing.T) {
 
 // Queue backlog is shared: it survives a consumer leaving, and is dropped only when the last one leaves.
 func TestQueueMemberLeaving(t *testing.T) {
-	tp := NewQueue[int](subj("leave"))
+	tp := NewQueue[int](subj("leave"), 0)
 	g, release := gate(t)
 	var entered, handled atomic.Int64
 	h := func(context.Context, int) {
@@ -451,7 +471,7 @@ func TestQueueMemberLeaving(t *testing.T) {
 
 	// Last member leaving drops what is still pending.
 	g2, release2 := gate(t)
-	tq := NewQueue[int](subj("leavelast"))
+	tq := NewQueue[int](subj("leavelast"), 0)
 	ent := make(chan struct{}, 1)
 	last := must(t)(tq.Subscribe(func(context.Context, int) { ent <- struct{}{}; <-g2 }))
 	for i := 0; i < 4; i++ {
@@ -468,7 +488,7 @@ func TestQueueMemberLeaving(t *testing.T) {
 
 // Members come and go while publishing; a stable member keeps the group alive, so nothing may be lost or duplicated.
 func TestQueueChurnNoLossNoDuplicates(t *testing.T) {
-	tp := NewQueue[int](subj("churn"))
+	tp := NewQueue[int](subj("churn"), 0)
 	const N = 20000
 	seen := make([]atomic.Int32, N)
 	var total atomic.Int64
@@ -512,11 +532,118 @@ func TestQueueChurnNoLossNoDuplicates(t *testing.T) {
 	}
 }
 
+// A full subscriber drops only its own new messages; the others still get everything.
+func TestTopicMaxLenDropsPerSubscriber(t *testing.T) {
+	const maxLen, N = 5, 20
+	tp := NewTopic[int](subj("maxlen"), maxLen)
+	g, release := gate(t)
+	aGot := make(chan int, N)
+	cEntered := make(chan struct{}, 1)
+	var cGot atomic.Int64
+	sub := must(t)
+	sub(tp.Subscribe(func(_ context.Context, v int) { aGot <- v }))
+	sub(tp.Subscribe(func(_ context.Context, v int) {
+		if cGot.Add(1) == 1 {
+			cEntered <- struct{}{}
+		}
+		<-g
+	}))
+	_ = tp.Publish(0)
+	take(t, cEntered) // C now holds message 0 in flight; its queue is empty
+	waitFor(t, "A to receive 0", func() bool { return len(aGot) == 1 })
+	for i := 1; i < N; i++ {
+		_ = tp.Publish(i)
+		// Pace the publisher so A, which has the same limit, keeps up. C does not.
+		waitFor(t, "A to keep up", func() bool { return len(aGot) == i+1 })
+	}
+	// C queued 1..5 and dropped 6..19.
+	for i := 0; i < N; i++ {
+		if v := <-aGot; v != i {
+			t.Fatalf("A got %d, want %d", v, i)
+		}
+	}
+	st := tp.Stats()
+	if st.Dropped != N-1-maxLen || st.Discarded != 0 || st.Lags[1] != maxLen || st.MaxLen != maxLen {
+		t.Fatalf("unexpected stats %+v", st)
+	}
+	release()
+	waitFor(t, "C to finish what it kept", func() bool { return cGot.Load() == 1+maxLen })
+}
+
+// A stalled subscriber's memory stays bounded however much is published.
+func TestTopicMaxLenBoundsMemory(t *testing.T) {
+	const maxLen, N = 10, 1_000_000
+	tp := NewTopic[int](subj("bounded"), maxLen)
+	g, _ := gate(t)
+	entered := make(chan struct{}, 1)
+	must(t)(tp.Subscribe(func(context.Context, int) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-g
+	}))
+	_ = tp.Publish(0)
+	take(t, entered)
+	for i := 1; i < N; i++ {
+		_ = tp.Publish(i)
+	}
+	st := tp.Stats()
+	if st.Lags[0] != maxLen || st.Dropped != N-1-maxLen {
+		t.Fatalf("unexpected stats %+v", st)
+	}
+}
+
+// With every consumer busy, at most maxLen messages wait; the rest are dropped.
+func TestQueueMaxLen(t *testing.T) {
+	const maxLen, N = 3, 10
+	q := NewQueue[int](subj("qmaxlen"), maxLen)
+	g, release := gate(t)
+	entered := make(chan struct{}, 1)
+	var handled atomic.Int64
+	must(t)(q.Subscribe(func(context.Context, int) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-g
+		handled.Add(1)
+	}))
+	_ = q.Publish(0)
+	take(t, entered) // the consumer holds message 0; the queue is empty
+	for i := 1; i < N; i++ {
+		_ = q.Publish(i)
+	}
+	st := q.Stats()
+	if st.Pending != maxLen || st.Dropped != N-1-maxLen || st.MaxLen != maxLen {
+		t.Fatalf("unexpected stats %+v", st)
+	}
+	release()
+	waitFor(t, "kept messages to be handled", func() bool { return handled.Load() == 1+maxLen })
+	if st := q.Stats(); st.Handled != 1+maxLen || st.Pending != 0 {
+		t.Fatalf("unexpected stats %+v", st)
+	}
+}
+
+// An idle consumer always accepts: maxLen only limits messages that have to wait.
+func TestQueueMaxLenAllowsIdleHandoff(t *testing.T) {
+	q := NewQueue[int](subj("qhandoff"), 1)
+	var total atomic.Int64
+	must(t)(q.Subscribe(func(context.Context, int) { total.Add(1) }))
+	for i := 0; i < 200; i++ {
+		_ = q.Publish(i)
+		waitFor(t, "consumer idle", func() bool { return total.Load() == int64(i+1) && q.Stats().Idle == 1 })
+	}
+	if st := q.Stats(); st.Dropped != 0 {
+		t.Fatalf("unexpected stats %+v", st)
+	}
+}
+
 // A stalled topic does not delay another topic.
 func TestTopicsAreIndependent(t *testing.T) {
-	a := NewTopic[int](subj("isoA"))
-	b := NewTopic[int](subj("isoB"))
-	aq := NewQueue[int](subj("isoAQ"))
+	a := NewTopic[int](subj("isoA"), 0)
+	b := NewTopic[int](subj("isoB"), 0)
+	aq := NewQueue[int](subj("isoAQ"), 0)
 	g, release := gate(t)
 	must(t)(a.Subscribe(func(context.Context, int) { <-g }))
 	must(t)(aq.Subscribe(func(context.Context, int) { <-g }))
@@ -537,7 +664,7 @@ func TestTopicsAreIndependent(t *testing.T) {
 }
 
 func TestSelfUnsubscribeInHandler(t *testing.T) {
-	tp := NewTopic[int](subj("self"))
+	tp := NewTopic[int](subj("self"), 0)
 	ready := make(chan struct{})
 	var count atomic.Int32
 	var sub *Subscription
@@ -557,7 +684,7 @@ func TestSelfUnsubscribeInHandler(t *testing.T) {
 	if count.Load() != 1 {
 		t.Fatalf("expected exactly 1 execution before self-unsubscribe, got %d", count.Load())
 	}
-	waitFor(t, "log release", func() bool { return tp.Stats().Retained == 0 })
+	waitFor(t, "queues to drain", func() bool { return lagSum(tp.Stats()) == 0 })
 }
 
 func TestPanicIsolationAndHook(t *testing.T) {
@@ -568,7 +695,7 @@ func TestPanicIsolationAndHook(t *testing.T) {
 	})
 	t.Cleanup(func() { SetOnPanic(nil) })
 
-	tp := NewQueue[int](subj("panic"))
+	tp := NewQueue[int](subj("panic"), 0)
 	next := make(chan int, 1)
 	var calls atomic.Int32
 	must(t)(tp.Subscribe(func(_ context.Context, v int) {
@@ -590,7 +717,7 @@ func TestPanicIsolationAndHook(t *testing.T) {
 }
 
 func TestSubscriptionAccessorsAndContextCancel(t *testing.T) {
-	tp := NewTopic[int](subj("accessors"))
+	tp := NewTopic[int](subj("accessors"), 0)
 	entered := make(chan struct{})
 	canceled := make(chan struct{})
 	s1 := must(t)(tp.Subscribe(func(ctx context.Context, _ int) {
@@ -598,7 +725,7 @@ func TestSubscriptionAccessorsAndContextCancel(t *testing.T) {
 		<-ctx.Done()
 		close(canceled)
 	}))
-	tq := NewQueue[int](subj("accessorsq"))
+	tq := NewQueue[int](subj("accessorsq"), 0)
 	s2 := must(t)(tq.Subscribe(func(context.Context, int) {}))
 	if s1.Subject() != tp.Subject() || s2.Subject() != tq.Subject() {
 		t.Fatalf("unexpected accessors: %q %q", s1.Subject(), s2.Subject())
@@ -613,7 +740,7 @@ func TestSubscriptionAccessorsAndContextCancel(t *testing.T) {
 }
 
 func TestStatsListsDeclaredTopics(t *testing.T) {
-	tp := NewTopic[int](subj("stats"))
+	tp := NewTopic[int](subj("stats"), 0)
 	found := false
 	for _, st := range Stats() {
 		if st.Subject == tp.Subject() {
@@ -626,7 +753,7 @@ func TestStatsListsDeclaredTopics(t *testing.T) {
 }
 
 func BenchmarkPublish(b *testing.B) {
-	tp := NewTopic[int](subj("bench"))
+	tp := NewTopic[int](subj("bench"), 0)
 	var n atomic.Int64
 	done := make(chan struct{})
 	s, _ := tp.Subscribe(func(context.Context, int) {
@@ -644,7 +771,7 @@ func BenchmarkPublish(b *testing.B) {
 }
 
 func BenchmarkPublishFanout8(b *testing.B) {
-	tp := NewTopic[[]byte](subj("benchfan"))
+	tp := NewTopic[[]byte](subj("benchfan"), 0)
 	var n atomic.Int64
 	done := make(chan struct{})
 	payload := make([]byte, 4096)
@@ -665,7 +792,7 @@ func BenchmarkPublishFanout8(b *testing.B) {
 }
 
 func BenchmarkQueuePublish(b *testing.B) {
-	tp := NewQueue[int](subj("benchq"))
+	tp := NewQueue[int](subj("benchq"), 0)
 	var n atomic.Int64
 	done := make(chan struct{})
 	for i := 0; i < 4; i++ {

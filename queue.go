@@ -9,7 +9,7 @@ import (
 // Queue is a typed, fully asynchronous work queue: every message is handled by
 // exactly one subscriber. Declare it once and use it from anywhere in the process:
 //
-//	var SendEmail = msgbus.NewQueue[SendEmailTask]("task.email.send.v1")
+//	var SendEmail = msgbus.NewQueue[SendEmailTask]("task.email.send.v1", 0)
 //
 //	for i := 0; i < 4; i++ {
 //	    SendEmail.Subscribe(func(ctx context.Context, t SendEmailTask) { ... })
@@ -18,11 +18,13 @@ import (
 //
 // Delivery model, independent of every other topic:
 //
-//   - Publish hands the message over and returns. It never waits for a handler
-//     and never drops: memory grows if consumers are slower than producers.
+//   - Publish hands the message over and returns. It never waits for a handler.
 //   - If some subscribers are idle, the message goes to a random idle one.
 //     If all are busy, it waits in the queue and the first subscriber to
 //     become idle takes it, oldest message first.
+//   - maxLen limits the number of waiting messages (not those being handled).
+//     When the queue is full, new messages are dropped. maxLen 0 means no
+//     limit: nothing is ever dropped and memory grows until consumers catch up.
 //   - Each subscriber runs one message at a time; the number of subscribers is
 //     the concurrency. Completion order across subscribers is not guaranteed.
 //   - Messages published while there is no subscriber are discarded. When the
@@ -32,12 +34,13 @@ import (
 // treated as read-only after Publish.
 type Queue[T any] struct{ st *queueState[T] }
 
-// NewQueue declares a work Queue. Declaring the same subject again with the
-// same mode and payload type returns a handle to the same queue. It panics if
-// subject is invalid or was already declared as a Topic or with another
-// payload type.
-func NewQueue[T any](subject string) Queue[T] {
-	return Queue[T]{st: declare[T](subject, kindQueue, &queueState[T]{subject: subject})}
+// NewQueue declares a work Queue with a limit on waiting messages (0 =
+// unlimited). Declaring the same subject again with the same mode, payload
+// type and maxLen returns a handle to the same queue. It panics if subject is
+// invalid, maxLen is negative, or the subject was already declared as a Topic
+// or with a different payload type or maxLen.
+func NewQueue[T any](subject string, maxLen int) Queue[T] {
+	return Queue[T]{st: declare[T](subject, kindQueue, maxLen, &queueState[T]{subject: subject, maxLen: maxLen})}
 }
 
 // Subject returns the declared subject.
@@ -82,6 +85,7 @@ func (q Queue[T]) Stats() TopicStats {
 type queueState[T any] struct {
 	counters
 	subject string
+	maxLen  int // limit on waiting messages; 0 = unlimited
 
 	mu      sync.Mutex
 	pending ring[T] // messages waiting for an idle member
@@ -109,16 +113,23 @@ func (s *queueState[T]) publish(v T) {
 		s.discarded.Add(1)
 		return
 	}
-	s.dispatchLocked(v)
+	ok := s.dispatchLocked(v)
 	s.mu.Unlock()
+	if !ok {
+		s.dropped.Add(1)
+	}
 }
 
 // dispatchLocked gives v to a random idle member, or parks it in pending.
-func (s *queueState[T]) dispatchLocked(v T) {
+// It reports false if every member is busy and the queue is full.
+func (s *queueState[T]) dispatchLocked(v T) bool {
 	n := len(s.idle)
 	if n == 0 {
+		if s.maxLen > 0 && s.pending.n >= s.maxLen {
+			return false
+		}
 		s.pending.push(v)
-		return
+		return true
 	}
 	i := rand.IntN(n)
 	m := s.idle[i]
@@ -128,6 +139,7 @@ func (s *queueState[T]) dispatchLocked(v T) {
 	m.idle = false
 	m.slot, m.has = v, true
 	notify(m.wake)
+	return true
 }
 
 func (s *queueState[T]) subscribe(h func(context.Context, T)) *Subscription {
@@ -152,7 +164,7 @@ func (s *queueState[T]) unsubscribe(m *member[T]) {
 		s.idle = removeSub(s.idle, m)
 		m.idle = false
 	}
-	var lost uint64
+	var lost, dropped uint64
 	switch {
 	case len(s.members) == 0:
 		// Last consumer gone: nobody is left to take what is waiting.
@@ -166,10 +178,13 @@ func (s *queueState[T]) unsubscribe(m *member[T]) {
 		v := m.slot
 		var zero T
 		m.slot, m.has = zero, false
-		s.dispatchLocked(v)
+		if !s.dispatchLocked(v) {
+			dropped++
+		}
 	}
 	s.mu.Unlock()
 	s.discarded.Add(lost)
+	s.dropped.Add(dropped)
 	m.cancel()
 }
 
@@ -209,8 +224,10 @@ func (s *queueState[T]) snapshot() TopicStats {
 	st := TopicStats{
 		Subject:       s.subject,
 		Kind:          string(kindQueue),
+		MaxLen:        s.maxLen,
 		Published:     s.published.Load(),
 		Handled:       s.handled.Load(),
+		Dropped:       s.dropped.Load(),
 		Discarded:     s.discarded.Load(),
 		HandlerPanics: s.panics.Load(),
 	}

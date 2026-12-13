@@ -12,8 +12,9 @@ import (
 
 // Contract declarations (in a real modular monolith, put these in a shared contracts package).
 var (
-	OrderCreated = msgbus.NewTopic[OrderCreatedEvent]("event.order.created.v1")
-	EmailSend    = msgbus.NewQueue[SendEmailTask]("task.email.send.v1")
+	// The last argument is the queue limit: 0 = unlimited, N = drop new messages once N are waiting.
+	OrderCreated = msgbus.NewTopic[OrderCreatedEvent]("event.order.created.v1", 0)
+	EmailSend    = msgbus.NewQueue[SendEmailTask]("task.email.send.v1", 1000)
 )
 
 type OrderCreatedEvent struct {

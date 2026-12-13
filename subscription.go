@@ -85,7 +85,7 @@ func notify(ch chan struct{}) {
 
 // counters are per-topic totals, kept atomic so handlers can update them outside the topic lock.
 type counters struct {
-	published, handled, discarded, panics atomic.Uint64
+	published, handled, discarded, dropped, panics atomic.Uint64
 }
 
 // runHandler calls h with panic isolation and accounting.

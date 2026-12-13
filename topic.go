@@ -10,7 +10,7 @@ import (
 // receives every message. Declare it once (typically as a package-level var in
 // a contract package) and use it from anywhere in the process:
 //
-//	var OrderCreated = msgbus.NewTopic[OrderCreatedEvent]("event.order.created.v1")
+//	var OrderCreated = msgbus.NewTopic[OrderCreatedEvent]("event.order.created.v1", 0)
 //
 //	sub, _ := OrderCreated.Subscribe(func(ctx context.Context, e OrderCreatedEvent) { ... })
 //	_ = OrderCreated.Publish(OrderCreatedEvent{...})
@@ -18,12 +18,14 @@ import (
 //
 // Delivery model, independent of every other topic:
 //
-//   - Publish appends the message to the topic's log and returns. It never
-//     waits for a handler and never drops: memory grows if consumers are
-//     slower than producers.
-//   - All subscribers share that one log. Each has its own read position
-//     (watermark) and consumes at its own pace, one message at a time, in
-//     publish order. A message is released once every subscriber has taken it.
+//   - Publish puts the message into every subscriber's own queue and returns.
+//     It never waits for a handler.
+//   - Each subscriber consumes its own queue at its own pace, one message at a
+//     time, in publish order. A slow subscriber never delays the others.
+//   - maxLen limits each subscriber's queue (messages waiting, not counting the
+//     one being handled). When a subscriber's queue is full, new messages are
+//     dropped for that subscriber only. maxLen 0 means no limit: nothing is
+//     ever dropped and memory grows until consumers catch up.
 //   - Messages published while there is no subscriber are discarded. A new
 //     subscriber sees only messages published after it subscribed.
 //
@@ -31,12 +33,13 @@ import (
 // treated as read-only after Publish.
 type Topic[T any] struct{ st *topicState[T] }
 
-// NewTopic declares a broadcast Topic. Declaring the same subject again with
-// the same mode and payload type returns a handle to the same topic. It panics
-// if subject is invalid or was already declared as a Queue or with another
-// payload type.
-func NewTopic[T any](subject string) Topic[T] {
-	return Topic[T]{st: declare[T](subject, kindBroadcast, &topicState[T]{subject: subject})}
+// NewTopic declares a broadcast Topic with a per-subscriber queue limit
+// (0 = unlimited). Declaring the same subject again with the same mode,
+// payload type and maxLen returns a handle to the same topic. It panics if
+// subject is invalid, maxLen is negative, or the subject was already declared
+// as a Queue or with a different payload type or maxLen.
+func NewTopic[T any](subject string, maxLen int) Topic[T] {
+	return Topic[T]{st: declare[T](subject, kindBroadcast, maxLen, &topicState[T]{subject: subject, maxLen: maxLen})}
 }
 
 // Subject returns the declared subject.
@@ -78,25 +81,24 @@ func (t Topic[T]) Stats() TopicStats {
 }
 
 // topicState is the whole state of one broadcast topic. mu guards everything
-// below it; it is held only for O(1)/O(subscribers) pointer and index updates,
+// below it; it is held only for O(subscribers) queue appends and flag updates,
 // never while a handler runs, and is shared with no other topic.
 type topicState[T any] struct {
 	counters
 	subject string
+	maxLen  int // per-subscriber queue limit; 0 = unlimited
 
 	mu   sync.Mutex
-	log  ring[T] // seq range [log.base, log.end())
 	subs []*bsub[T]
 }
 
-// bsub is a broadcast subscriber. next is its watermark: the sequence number
-// of the next log entry it will take.
+// bsub is a broadcast subscriber with its own queue.
 type bsub[T any] struct {
 	Subscription
 	t       *topicState[T]
 	handler func(context.Context, T)
-	next    uint64
-	idle    bool // parked and waiting for wake
+	q       ring[T] // messages waiting for this subscriber
+	idle    bool    // parked and waiting for wake
 	removed bool
 	wake    chan struct{}
 }
@@ -109,26 +111,21 @@ func (s *topicState[T]) publish(v T) {
 		s.discarded.Add(1)
 		return
 	}
-	s.log.push(v)
+	var dropped uint64
 	for _, b := range s.subs {
+		if s.maxLen > 0 && b.q.n >= s.maxLen {
+			dropped++
+			continue
+		}
+		b.q.push(v)
 		if b.idle {
 			b.idle = false
 			notify(b.wake)
 		}
 	}
 	s.mu.Unlock()
-}
-
-// trimLocked releases log entries that every subscriber has taken.
-func (s *topicState[T]) trimLocked() {
-	lowest := s.log.end()
-	for _, b := range s.subs {
-		if b.next < lowest {
-			lowest = b.next
-		}
-	}
-	if n := int(lowest - s.log.base); n > 0 {
-		s.log.drop(n)
+	if dropped > 0 {
+		s.dropped.Add(dropped)
 	}
 }
 
@@ -136,8 +133,7 @@ func (s *topicState[T]) subscribe(h func(context.Context, T)) *Subscription {
 	b := &bsub[T]{t: s, handler: h, wake: make(chan struct{}, 1)}
 	b.init(s.subject, func() { s.unsubscribe(b) })
 	s.mu.Lock()
-	b.next = s.log.end() // no history
-	s.subs = append(s.subs, b)
+	s.subs = append(s.subs, b) // no history: the queue starts empty
 	s.mu.Unlock()
 	go b.run()
 	return &b.Subscription
@@ -151,10 +147,10 @@ func (s *topicState[T]) unsubscribe(b *bsub[T]) {
 	}
 	b.removed = true
 	s.subs = removeSub(s.subs, b)
-	lag := s.log.end() - b.next
-	s.trimLocked()
+	lost := uint64(b.q.n)
+	b.q = ring[T]{} // release the backlog now
 	s.mu.Unlock()
-	s.discarded.Add(lag)
+	s.discarded.Add(lost)
 	b.cancel()
 }
 
@@ -167,13 +163,8 @@ func (b *bsub[T]) run() {
 			s.mu.Unlock()
 			return
 		}
-		if b.next < s.log.end() {
-			v := s.log.at(b.next)
-			wasOldest := b.next == s.log.base
-			b.next++
-			if wasOldest {
-				s.trimLocked()
-			}
+		if b.q.n > 0 {
+			v := b.q.pop()
 			s.mu.Unlock()
 			runHandler(&s.counters, &b.Subscription, b.handler, v)
 			continue
@@ -192,15 +183,16 @@ func (b *bsub[T]) run() {
 type TopicStats struct {
 	Subject       string
 	Kind          string // "Topic" (broadcast) or "Queue"
+	MaxLen        int    // declared queue limit; 0 = unlimited
 	Published     uint64 // accepted by Publish
 	Handled       uint64 // handler invocations finished (including panicked ones)
-	Discarded     uint64 // messages dropped for lack of subscribers or on Unsubscribe
+	Dropped       uint64 // messages (per recipient) refused because a queue was full
+	Discarded     uint64 // messages (per recipient) discarded for lack of subscribers or on Unsubscribe
 	HandlerPanics uint64
 
 	// Topic only.
 	Subscribers int   // broadcast subscribers
-	Retained    int   // messages still held in the shared log
-	Lags        []int // unconsumed messages per subscriber
+	Lags        []int // messages waiting per subscriber
 
 	// Queue only.
 	Members int // consumers
@@ -212,17 +204,17 @@ func (s *topicState[T]) snapshot() TopicStats {
 	st := TopicStats{
 		Subject:       s.subject,
 		Kind:          string(kindBroadcast),
+		MaxLen:        s.maxLen,
 		Published:     s.published.Load(),
 		Handled:       s.handled.Load(),
+		Dropped:       s.dropped.Load(),
 		Discarded:     s.discarded.Load(),
 		HandlerPanics: s.panics.Load(),
 	}
 	s.mu.Lock()
 	st.Subscribers = len(s.subs)
-	st.Retained = s.log.n
-	end := s.log.end()
 	for _, b := range s.subs {
-		st.Lags = append(st.Lags, int(end-b.next))
+		st.Lags = append(st.Lags, b.q.n)
 	}
 	s.mu.Unlock()
 	return st
