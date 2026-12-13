@@ -2,241 +2,239 @@ package msgbus
 
 import (
 	"context"
-	"reflect"
-	"sync/atomic"
+	"sort"
+	"sync"
 )
 
-// Topic is a typed event channel. Declare it once (typically as a package-level
-// var in the owning module's contract package) and share it with publishers
-// and subscribers:
+// Topic is a typed, fully asynchronous broadcast channel: every subscriber
+// receives every message. Declare it once (typically as a package-level var in
+// a contract package) and use it from anywhere in the process:
 //
 //	var OrderCreated = msgbus.NewTopic[OrderCreatedEvent]("event.order.created.v1")
 //
-// Payloads are copied directly into typed per-subscriber mailboxes with zero
-// heap allocations; reference fields (slices, maps, pointers) are shared and
-// must be treated as read-only after Publish.
-type Topic[T any] struct{ subject string }
+//	sub, _ := OrderCreated.Subscribe(func(ctx context.Context, e OrderCreatedEvent) { ... })
+//	_ = OrderCreated.Publish(OrderCreatedEvent{...})
+//	sub.Unsubscribe()
+//
+// Delivery model, independent of every other topic:
+//
+//   - Publish appends the message to the topic's log and returns. It never
+//     waits for a handler and never drops: memory grows if consumers are
+//     slower than producers.
+//   - All subscribers share that one log. Each has its own read position
+//     (watermark) and consumes at its own pace, one message at a time, in
+//     publish order. A message is released once every subscriber has taken it.
+//   - Messages published while there is no subscriber are discarded. A new
+//     subscriber sees only messages published after it subscribed.
+//
+// Slices, maps and pointers inside T are shared, not copied, and must be
+// treated as read-only after Publish.
+type Topic[T any] struct{ st *topicState[T] }
 
-// NewTopic declares a Topic. It panics if subject is invalid or was already
-// declared with a different kind or payload type.
+// NewTopic declares a broadcast Topic. Declaring the same subject again with
+// the same mode and payload type returns a handle to the same topic. It panics
+// if subject is invalid or was already declared as a Queue or with another
+// payload type.
 func NewTopic[T any](subject string) Topic[T] {
-	declare(subject, declaration{kind: "Topic", req: reflect.TypeFor[T]()})
-	return Topic[T]{subject: subject}
+	return Topic[T]{st: declare[T](subject, kindBroadcast, &topicState[T]{subject: subject})}
 }
 
 // Subject returns the declared subject.
-func (t Topic[T]) Subject() string { return t.subject }
+func (t Topic[T]) Subject() string {
+	if t.st == nil {
+		return ""
+	}
+	return t.st.subject
+}
 
-// Publish delivers v asynchronously to every Subscribe handler and to one
-// member of every queue group. A nil error means the publish was accepted,
-// not that any handler received or processed it.
-func (t Topic[T]) Publish(ctx context.Context, b *Bus, v T) error {
-	if t.subject == "" {
+// Publish hands v to the topic and returns immediately. A nil error means v
+// was accepted, not that anyone received or processed it.
+func (t Topic[T]) Publish(v T) error {
+	if t.st == nil {
 		return ErrInvalidSubject
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	b.mu.RLock()
-	if b.state != Running {
-		b.mu.RUnlock()
-		return ErrClosed
-	}
-	if err := ctx.Err(); err != nil {
-		b.mu.RUnlock()
-		return err
-	}
-	b.stats.published.Add(1)
-	if raw := b.topics[t.subject]; raw != nil {
-		raw.(*topicRoute[T]).dispatch(b, v)
-	}
-	b.mu.RUnlock()
+	t.st.publish(v)
 	return nil
 }
 
-// Subscribe registers a broadcast handler: each subscription receives every event.
-func (t Topic[T]) Subscribe(ctx context.Context, b *Bus, h func(context.Context, T)) (*Subscription, error) {
-	if t.subject == "" {
+// Subscribe registers a handler that receives every message published after
+// this call, in order, one at a time.
+func (t Topic[T]) Subscribe(h func(context.Context, T)) (*Subscription, error) {
+	if t.st == nil {
 		return nil, ErrInvalidSubject
 	}
 	if h == nil {
 		return nil, ErrInvalidHandler
 	}
-	return subscribeTopic(ctx, b, t.subject, "", false, h)
+	return t.st.subscribe(h), nil
 }
 
-// QueueSubscribe registers a load-balanced handler: each event goes to one
-// non-full member of the (topic, queue) group via atomic round-robin. Call it
-// several times with the same queue to consume concurrently.
-func (t Topic[T]) QueueSubscribe(ctx context.Context, b *Bus, queue string, h func(context.Context, T)) (*Subscription, error) {
-	if t.subject == "" {
-		return nil, ErrInvalidSubject
+// Stats returns a snapshot of this topic.
+func (t Topic[T]) Stats() TopicStats {
+	if t.st == nil {
+		return TopicStats{}
 	}
-	if !validQueue(queue) {
-		return nil, ErrInvalidQueue
-	}
-	if h == nil {
-		return nil, ErrInvalidHandler
-	}
-	return subscribeTopic(ctx, b, t.subject, queue, true, h)
+	return t.st.snapshot()
 }
 
-type topicRoute[T any] struct {
-	normal []*topicSub[T]
-	groups map[string]*topicGroup[T]
+// topicState is the whole state of one broadcast topic. mu guards everything
+// below it; it is held only for O(1)/O(subscribers) pointer and index updates,
+// never while a handler runs, and is shared with no other topic.
+type topicState[T any] struct {
+	counters
+	subject string
+
+	mu   sync.Mutex
+	log  ring[T] // seq range [log.base, log.end())
+	subs []*bsub[T]
 }
 
-func (tr *topicRoute[T]) queueGroupCount() int { return len(tr.groups) }
-
-type topicGroup[T any] struct {
-	members []*topicSub[T]
-	next    atomic.Uint64
-}
-
-type topicSub[T any] struct {
+// bsub is a broadcast subscriber. next is its watermark: the sequence number
+// of the next log entry it will take.
+type bsub[T any] struct {
 	Subscription
+	t       *topicState[T]
 	handler func(context.Context, T)
-	mailbox chan T
+	next    uint64
+	idle    bool // parked and waiting for wake
+	removed bool
+	wake    chan struct{}
 }
 
-func subscribeTopic[T any](ctx context.Context, b *Bus, subject, queue string, grouped bool, h func(context.Context, T)) (*Subscription, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
+func (s *topicState[T]) publish(v T) {
+	s.published.Add(1)
+	s.mu.Lock()
+	if len(s.subs) == 0 {
+		s.mu.Unlock()
+		s.discarded.Add(1)
+		return
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if err := b.canSubscribeLocked(ctx); err != nil {
-		return nil, err
-	}
-
-	ts := &topicSub[T]{
-		handler: h,
-		mailbox: make(chan T, b.opts.MaxPendingMessages),
-	}
-	tr, _ := b.topics[subject].(*topicRoute[T])
-	if tr == nil {
-		tr = &topicRoute[T]{groups: make(map[string]*topicGroup[T])}
-		b.topics[subject] = tr
-	}
-	if grouped {
-		g := tr.groups[queue]
-		if g == nil {
-			g = &topicGroup[T]{}
-			tr.groups[queue] = g
+	s.log.push(v)
+	for _, b := range s.subs {
+		if b.idle {
+			b.idle = false
+			notify(b.wake)
 		}
-		g.members = append(g.members, ts)
-	} else {
-		tr.normal = append(tr.normal, ts)
 	}
-
-	b.registerSubLocked(&ts.Subscription, subject, queue, func() {
-		if cur, _ := b.topics[subject].(*topicRoute[T]); cur != nil {
-			if grouped {
-				if g := cur.groups[queue]; g != nil {
-					if g.members = removeSub(g.members, ts); len(g.members) == 0 {
-						delete(cur.groups, queue)
-					}
-				}
-			} else {
-				cur.normal = removeSub(cur.normal, ts)
-			}
-			if len(cur.normal) == 0 && len(cur.groups) == 0 {
-				delete(b.topics, subject)
-			}
-		}
-		var discarded int64
-		ts.mu.Lock()
-		if ts.active {
-			ts.active = false
-			ts.cancel()
-			close(ts.mailbox)
-			for range ts.mailbox {
-				ts.count--
-				discarded++
-			}
-		}
-		ts.mu.Unlock()
-		if discarded > 0 {
-			b.stats.pendingMessages.Add(-discarded)
-			b.stats.discarded.Add(uint64(discarded))
-		}
-	})
-	go ts.run()
-	return &ts.Subscription, nil
+	s.mu.Unlock()
 }
 
-func (tr *topicRoute[T]) dispatch(b *Bus, v T) {
-	for _, ts := range tr.normal {
-		if !ts.enqueue(b, v) {
-			b.stats.dropped.Add(1)
+// trimLocked releases log entries that every subscriber has taken.
+func (s *topicState[T]) trimLocked() {
+	lowest := s.log.end()
+	for _, b := range s.subs {
+		if b.next < lowest {
+			lowest = b.next
 		}
 	}
-	for _, g := range tr.groups {
-		n := len(g.members)
-		start := int((g.next.Add(1) - 1) % uint64(n))
-		ok := false
-		for i := 0; i < n; i++ {
-			if g.members[(start+i)%n].enqueue(b, v) {
-				ok = true
-				break
-			}
-		}
-		if !ok {
-			b.stats.dropped.Add(1)
-		}
+	if n := int(lowest - s.log.base); n > 0 {
+		s.log.drop(n)
 	}
 }
 
-func (ts *topicSub[T]) enqueue(b *Bus, v T) bool {
-	ts.mu.Lock()
-	if !ts.active || ts.count >= b.opts.MaxPendingMessages {
-		ts.mu.Unlock()
-		return false
-	}
-	// count includes an event dequeued by the worker but not yet completed,
-	// so count < cap(mailbox) guarantees this send never blocks.
-	ts.count++
-	b.stats.pendingMessages.Add(1)
-	b.stats.enqueued.Add(1)
-	ts.mailbox <- v
-	ts.mu.Unlock()
-	return true
+func (s *topicState[T]) subscribe(h func(context.Context, T)) *Subscription {
+	b := &bsub[T]{t: s, handler: h, wake: make(chan struct{}, 1)}
+	b.init(s.subject, func() { s.unsubscribe(b) })
+	s.mu.Lock()
+	b.next = s.log.end() // no history
+	s.subs = append(s.subs, b)
+	s.mu.Unlock()
+	go b.run()
+	return &b.Subscription
 }
 
-func (ts *topicSub[T]) run() {
-	b := ts.bus
-	defer b.finishWorker(&ts.Subscription)
-	for v := range ts.mailbox {
-		ts.mu.Lock()
-		skip := !ts.active
-		if skip {
-			ts.count--
+func (s *topicState[T]) unsubscribe(b *bsub[T]) {
+	s.mu.Lock()
+	if b.removed {
+		s.mu.Unlock()
+		return
+	}
+	b.removed = true
+	s.subs = removeSub(s.subs, b)
+	lag := s.log.end() - b.next
+	s.trimLocked()
+	s.mu.Unlock()
+	s.discarded.Add(lag)
+	b.cancel()
+}
+
+func (b *bsub[T]) run() {
+	defer close(b.done)
+	s := b.t
+	for {
+		s.mu.Lock()
+		if b.removed {
+			s.mu.Unlock()
+			return
 		}
-		ts.mu.Unlock()
-		if skip {
-			b.stats.pendingMessages.Add(-1)
-			b.stats.discarded.Add(1)
+		if b.next < s.log.end() {
+			v := s.log.at(b.next)
+			wasOldest := b.next == s.log.base
+			b.next++
+			if wasOldest {
+				s.trimLocked()
+			}
+			s.mu.Unlock()
+			runHandler(&s.counters, &b.Subscription, b.handler, v)
 			continue
 		}
-		p := ts.execute(v)
-		ts.mu.Lock()
-		ts.count--
-		ts.mu.Unlock()
-		b.stats.pendingMessages.Add(-1)
-		b.stats.handled.Add(1)
-		if p != nil {
-			b.stats.handlerPanics.Add(1)
-			b.invokeOnPanic(p)
+		b.idle = true
+		s.mu.Unlock()
+		select {
+		case <-b.wake:
+		case <-b.ctx.Done():
 		}
 	}
 }
 
-func (ts *topicSub[T]) execute(v T) (p *PanicInfo) {
-	defer func() {
-		if r := recover(); r != nil {
-			p = ts.bus.newPanicInfo(ts.subject, ts.queue, r)
-		}
-	}()
-	ts.handler(ts.ctx, v)
-	return nil
+// TopicStats is a point-in-time view of one Topic or Queue. Counters are read
+// individually, so cross-field equations may be off by in-flight operations.
+type TopicStats struct {
+	Subject       string
+	Kind          string // "Topic" (broadcast) or "Queue"
+	Published     uint64 // accepted by Publish
+	Handled       uint64 // handler invocations finished (including panicked ones)
+	Discarded     uint64 // messages dropped for lack of subscribers or on Unsubscribe
+	HandlerPanics uint64
+
+	// Topic only.
+	Subscribers int   // broadcast subscribers
+	Retained    int   // messages still held in the shared log
+	Lags        []int // unconsumed messages per subscriber
+
+	// Queue only.
+	Members int // consumers
+	Idle    int // consumers waiting for work
+	Pending int // messages waiting for an idle consumer
+}
+
+func (s *topicState[T]) snapshot() TopicStats {
+	st := TopicStats{
+		Subject:       s.subject,
+		Kind:          string(kindBroadcast),
+		Published:     s.published.Load(),
+		Handled:       s.handled.Load(),
+		Discarded:     s.discarded.Load(),
+		HandlerPanics: s.panics.Load(),
+	}
+	s.mu.Lock()
+	st.Subscribers = len(s.subs)
+	st.Retained = s.log.n
+	end := s.log.end()
+	for _, b := range s.subs {
+		st.Lags = append(st.Lags, int(end-b.next))
+	}
+	s.mu.Unlock()
+	return st
+}
+
+// Stats returns a snapshot of every declared Topic and Queue, sorted by subject.
+func Stats() []TopicStats {
+	var out []TopicStats
+	registry.Range(func(_, v any) bool {
+		out = append(out, v.(entry).state.snapshot())
+		return true
+	})
+	sort.Slice(out, func(i, j int) bool { return out[i].Subject < out[j].Subject })
+	return out
 }

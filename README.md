@@ -1,75 +1,29 @@
 # msgbus
 
-纯 Go 进程内强类型消息总线（`github.com/shenqil/msgbus`），仅依赖标准库，面向模块化单体应用的**异步快速解耦**。通过 `Topic[T]` 与 `Endpoint[Req, Resp]` 描述符在编译期绑定主题与类型，支持 **Pub/Sub**、**Queue Groups**、**RPC** 三种模式，**零序列化、事件热路径（值结构体与指针均）0 内存分配、无全局写锁争用**，非持久化 At-most-once。
+纯 Go 进程内强类型消息总线（`github.com/shenqil/msgbus`），仅依赖标准库，面向模块化单体应用的**全异步解耦**。进程级单例，直接调用 `Publish` / `Subscribe` / `Unsubscribe`，不需要构造或注入 Bus。一个主题要么是广播（`NewTopic`），要么是队列（`NewQueue`），声明时固定，不能混用。
 
-## 安装与快速验证
+- **发布立即返回**：`Publish` 只把消息交给主题，不等待任何 Handler。
+- **不丢消息**：队列无上限，消费慢于生产时内存增长，而不是丢弃。
+- **广播按水位消费**：每个订阅者按自己的速度消费，慢订阅者不影响快订阅者；所有订阅者都消费过的消息才释放。
+- **队列按空闲分配**：随机交给空闲的消费者，全忙则存起来等第一个空闲者。
+- **主题完全独立**：每个主题有自己的锁和队列，互不阻塞。
+- 非持久化，进程退出即丢弃，没有 RPC。
+
+## 安装与验证
 
 需要 Go 1.22+。
 
 ```bash
 go get github.com/shenqil/msgbus
-```
-
-本地验证与压测：
-
-```bash
 go vet ./...
 go test -race ./...
-go test -race -count=100 .
 go run ./example
-go test -run '^$' -bench=. -benchmem -benchtime=2s .
+go test -run '^$' -bench=. -benchmem .
 ```
 
-## 初始化与生命周期
+## 使用
 
-- **显式构造 + 依赖注入**：不要把 `*msgbus.Bus` 作为全局单例；在启动层（bootstrap）用 `msgbus.New(...)` 构造后注入各业务模块。
-- **先订阅，后放流量**：先注册完所有业务订阅与 RPC 服务，再启动 HTTP / 定时任务等外部入口。
-- **先停流量，再关闭**：退出时先停止外部流量，再使用带超时的 `ctx` 调用 `bus.Close(ctx)`。不可在正在运行的 Handler 内同步等待 `bus.Close` 或自身 `sub.Done()`。
-
-```go
-package main
-
-import (
-	"context"
-	"log"
-	"time"
-
-	"github.com/shenqil/msgbus"
-)
-
-func main() {
-	// 1. 初始化（零值字段自动使用默认值）
-	bus, err := msgbus.New(msgbus.Options{
-		RequestTimeout: 5 * time.Second,
-		OnPanic: func(p msgbus.PanicInfo) {
-			log.Printf("handler panic subject=%s queue=%s err=%v\n%s", p.Subject, p.Queue, p.Value, p.Stack)
-		},
-	})
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	// 2. 退出时关闭（带超时上下文）
-	defer func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		if err := bus.Close(ctx); err != nil {
-			log.Printf("bus close: %v", err)
-		}
-	}()
-
-	// 3. 将 bus 注入各模块并完成订阅注册，再启动服务入口
-	_ = bus
-}
-```
-
-## 三种模式使用方法（类型化描述符，编译期校验）
-
-> **模块解耦建议**：将共享的事件/RPC 结构体与描述符声明统一放在独立的契约包（如 `internal/contracts`），业务模块之间只依赖契约包与 `*msgbus.Bus`，避免循环依赖。同名 subject 若被声明成不同类型，程序启动阶段即会 panic。
-
-### 1. Pub/Sub（广播模式）
-
-每个订阅同一 `Topic` 的普通订阅者都会收到一份事件（一对多广播）。事件直接按值写入强类型 `chan T` 邮箱，无 `any` 接口装箱堆分配。
+先在契约包里声明主题，业务模块之间只依赖契约包。同名 subject 若被声明成不同类型，或同时声明为广播和队列，启动阶段即 panic。
 
 ```go
 type OrderCreatedEvent struct {
@@ -77,148 +31,103 @@ type OrderCreatedEvent struct {
 	UserID  int64
 }
 
-// 在契约包中声明一次，绑定 subject 与类型
 var OrderCreated = msgbus.NewTopic[OrderCreatedEvent]("event.order.created.v1")
+```
 
-// 订阅事件（可注册多个订阅者，互不排斥）
-sub, err := OrderCreated.Subscribe(ctx, bus, func(ctx context.Context, evt OrderCreatedEvent) {
-	log.Printf("notify order=%d user=%d", evt.OrderID, evt.UserID)
+### 广播（`NewTopic`）
+
+```go
+sub, err := OrderCreated.Subscribe(func(ctx context.Context, e OrderCreatedEvent) {
+	log.Printf("order=%d", e.OrderID)
 })
 if err != nil {
 	return err
 }
-defer sub.Unsubscribe() // 模块停止时取消；如需等待退出可等待 <-sub.Done()
+defer sub.Unsubscribe()
 
-// 发布事件（零序列化、值结构体与指针均热路径 0 分配）
-err = OrderCreated.Publish(ctx, bus, OrderCreatedEvent{
-	OrderID: 10001,
-	UserID:  1001,
-})
+_ = OrderCreated.Publish(OrderCreatedEvent{OrderID: 10001, UserID: 1001})
 ```
 
-### 2. Queue Group（队列组负载均衡模式）
+每个广播订阅者收到订阅之后发布的每条消息，单个订阅者内部串行、按发布顺序执行。
 
-同一个 `(Topic, queue)` 组内有多个订阅者时，每条事件通过原子轮询（跳过满载成员）投递给组内**其中一个**订阅者；不同 `queue` 组之间互不排斥。
+例如 A 每秒处理 100 条，B 50 条，C 20 条，1 秒内发布 50 条：A 约 0.5 秒追平后空闲，B 刚好消费完，C 继续慢慢消费。日志只保留 C 还没取走的消息，C 取走后释放。
 
-> 单订阅内部按入队顺序串行执行；需要并发消费时，对同一 `(Topic, queue)` 调用多次 `QueueSubscribe` 即可。
+### 队列（`NewQueue`）
 
 ```go
-type SendEmailTask struct {
-	To      string
-	Subject string
-}
+var EmailSend = msgbus.NewQueue[SendEmailTask]("task.email.send.v1")
 
-var EmailSend = msgbus.NewTopic[SendEmailTask]("task.email.send.v1")
-
-// 启动 4 个同组 worker 并发消费任务
 for i := 0; i < 4; i++ {
-	_, err := EmailSend.QueueSubscribe(ctx, bus, "email-workers",
-		func(ctx context.Context, task SendEmailTask) {
-			log.Printf("send email to=%s", task.To)
-		})
+	_, err := EmailSend.Subscribe(func(ctx context.Context, t SendEmailTask) {
+		send(t)
+	})
 	if err != nil {
 		return err
 	}
 }
-
-// 发布任务（每条任务仅被 email-workers 组内的 1 个 worker 处理）
-err := EmailSend.Publish(ctx, bus, SendEmailTask{To: "a@example.com", Subject: "welcome"})
+_ = EmailSend.Publish(SendEmailTask{To: "a@example.com"})
 ```
 
-### 3. Endpoint RPC（强类型进程内调用）
+每条消息只交给 1 个消费者：随机选空闲的；全部繁忙则存入队列，由最先空闲的消费者取走。并行度等于消费者数。队列主题上没有广播，广播主题上也没有队列。
 
-用于模块间点对点请求调用。同一 `Endpoint` 的所有 `Serve` 实例自动组成负载均衡组（优先路由至空闲实例以避免慢调用队头阻塞）；某实例退订时队列中未执行请求会自动故障转移至同组其他实例或立即快速失败（不挂起等超时）；**业务 `error` 原样透传**（支持 `errors.Is` / `errors.As`），**调用方 `ctx` 的值、超时与取消会透传给服务端**，服务端 panic 时调用方立即收到 `ErrHandlerPanic`。
+### 取消订阅与等待退出
 
 ```go
-type UserGetReq struct{ ID int64 }
-type UserGetResp struct {
-	ID   int64
-	Name string
-}
-
-var (
-	UserGet         = msgbus.NewEndpoint[UserGetReq, UserGetResp]("rpc.user.get.v1")
-	ErrUserNotFound = errors.New("user not found")
-)
-
-// 服务端注册
-_, err := UserGet.Serve(ctx, bus, func(ctx context.Context, req UserGetReq) (UserGetResp, error) {
-	if req.ID <= 0 {
-		return UserGetResp{}, ErrUserNotFound
-	}
-	return UserGetResp{ID: req.ID, Name: fmt.Sprintf("user-%d", req.ID)}, nil
-})
-if err != nil {
-	return err
-}
-
-// 调用方发起请求（未设置 ctx Deadline 时默认使用 Options.RequestTimeout）
-user, err := UserGet.Call(ctx, bus, UserGetReq{ID: 1001})
-if err != nil {
-	return err
-}
-log.Printf("user: %+v", user)
+sub.Unsubscribe() // 幂等，不等待；未取走的广播积压被丢弃
+<-sub.Done()      // 需要确认 Worker 已退出时再等待
 ```
 
-完整可运行示例见 [example/main.go](example/main.go)。
+Handler 的 `ctx` 在 `Unsubscribe` 时取消。Handler 可以取消自身订阅，但不得等待自身的 `Done()`。
 
-## 三种模式是否都是异步的？
+### Panic 与监控
 
-| 模式 | 调用方是否阻塞 | 底层投递与消费 | Handler Context |
-|---|---|---|---|
-| **Pub/Sub** | **否（异步）** | **异步** | 跟随订阅生命周期（`Unsubscribe` / `Close` 时取消） |
-| **Queue Group** | **否（异步）** | **异步** | 跟随订阅生命周期（`Unsubscribe` / `Close` 时取消） |
-| **Endpoint RPC** | **是（同步等待回复）** | **异步** | 继承本次调用 `ctx`（透传 Value/Deadline/取消，同时联动订阅关闭） |
+```go
+msgbus.SetOnPanic(func(p msgbus.PanicInfo) {
+	log.Printf("panic subject=%s err=%v\n%s", p.Subject, p.Value, p.Stack)
+})
+
+for _, st := range msgbus.Stats() { // 或 OrderCreated.Stats()
+	log.Printf("%s kind=%s lags=%v pending=%d", st.Subject, st.Kind, st.Lags, st.Pending)
+}
+```
+
+Handler panic 会被恢复，Worker 继续处理后续消息。因为不设上限，请监控广播的 `Lags` 和队列的 `Pending`，发现持续增长说明有 Handler 卡住或消费能力不足。
+
+完整示例见 [example/main.go](example/main.go)，行为细节见 [CONTRACT.md](CONTRACT.md)，设计图见 [DESIGN.md](DESIGN.md)。
 
 ## 浅拷贝与只读约定
 
-负载按值直接写入强类型泛型通道，不深拷贝引用类型字段（切片、map、指针），彻底避免进程内序列化和深拷贝开销。
+负载按值传递，不深拷贝切片、map、指针字段。调用方发布后不得原地修改，Handler 也必须视为只读。
 
-因此调用方与 Handler 必须遵守**只读约定**：
-- 传递含切片/map/指针字段的结构体或指针负载时，调用方在发布后**不得原地修改**其底层数据，Handler 也**必须将其视为只读**（如需修改请业务侧自行拷贝）。
+## 压测
 
-## 压测结果
+环境：`darwin/arm64` / Apple M4，`go test -run '^$' -bench=. -benchmem -benchtime=1s .`
 
-测试环境：`darwin/arm64` / Apple M4 / `go test -run '^$' -bench=. -benchmem -benchtime=1s .`
+| Benchmark | 场景 | 耗时 | 分配 |
+| --- | --- | ---: | ---: |
+| `BenchmarkPublish` | 单广播订阅，含消费完成同步 | 56.9 ns/op | 0 allocs/op |
+| `BenchmarkPublishFanout8` | 8 个广播订阅，4KB 切片负载 | 859.4 ns/op | 0 allocs/op |
+| `BenchmarkQueuePublish` | 4 个消费者的队列 | 168.3 ns/op | 0 allocs/op |
 
-| Benchmark | 场景说明 | 耗时 | 内存分配 | 吞吐估算 |
-|---|---|---:|---:|---:|
-| `BenchmarkPublish` | `Topic.Publish` 指针负载单订阅（含消费完成同步） | `232.4 ns/op` | **`0 B/op`, `0 allocs/op`** | ~430 万次/秒 |
-| `BenchmarkPublishValue` | `Topic.Publish` 值结构体负载单订阅（含消费完成同步） | `233.4 ns/op` | **`0 B/op`, `0 allocs/op`** | ~428 万次/秒 |
-| `BenchmarkPublishFanout4KB` | `Topic.Publish` 8 订阅广播（含 4KB 切片字段） | `2487 ns/op` | **`0 B/op`, `0 allocs/op`** | ~40.2 万次广播/秒（~322 万次投递/秒） |
-| `BenchmarkQueuePublish` | `Topic.QueueSubscribe` 4 worker | `292.4 ns/op` | **`0 B/op`, `0 allocs/op`** | ~342 万次/秒 |
-| `BenchmarkCall` | `Endpoint.Call` 单协程 1 对 1 | `1144 ns/op` | `1056 B/op`, `15 allocs/op` | ~87.4 万次/秒 |
-| `BenchmarkCallParallel` | `Endpoint.Call` 多协程并发，4 worker | `887.5 ns/op` | `1056 B/op`, `15 allocs/op` | ~113 万次/秒 |
-
-## 默认限制
-
-| 选项 | 默认值 |
-|---|---:|
-| MaxPendingMessages | 256（单订阅待执行 + 执行中上限） |
-| MaxSubscriptions | 1024（未退出 Worker 上限） |
-| MaxPendingRequests | 4096（在途 `Endpoint.Call` 上限） |
-| RequestTimeout | 5 秒（调用方未设置 Deadline 时的默认超时） |
-| OnPanic | nil（可选，`func(PanicInfo)`，在锁外回调，自带恢复边界） |
-
-0 使用默认值，负数无效。详见 [CONTRACT.md](CONTRACT.md)。
+`B/op` 为日志缓冲区扩容的摊销值，稳态下无逐消息分配。
 
 ## 目录结构
 
 ```text
 msgbus/
 ├── go.mod
-├── bus.go           # Bus、Options、PanicInfo、Stats 与生命周期控制
-├── subscription.go  # Subscription 公共句柄、Context 联动与 Panic 隔离
-├── declare.go       # 全局 Subject/类型登记与校验
-├── topic.go         # Topic[T] 描述符与强类型无装箱广播/队列组路由
-├── endpoint.go      # Endpoint[Req, Resp] 描述符、空闲优先负载均衡与退订故障转移
-├── errors.go        # 哨兵错误定义
-├── bus_test.go      # 完整单测、并发测试与 Benchmark
-├── example/main.go  # 可运行的模块化单体调用示例
-├── CONTRACT.md      # 行为契约与边界
-└── README.md
+├── topic.go         # Topic[T] 广播：每主题日志与水位、统计
+├── queue.go         # Queue[T] 队列：随机空闲分配与待处理队列
+├── ring.go          # 可增长/收缩的环形队列
+├── subscription.go  # Subscription 句柄、Panic 钩子
+├── declare.go       # 全局 subject 登记（模式与类型）与校验
+├── errors.go        # 哨兵错误
+├── topic_test.go    # 单测、并发测试与 Benchmark
+├── example/main.go  # 可运行示例
+├── CONTRACT.md      # 行为契约
+└── DESIGN.md        # 设计示意图
 ```
 
 ## 已知取舍
 
-面向纯进程内模块化单体场景，追求编译期类型安全、低延迟、零序列化与简洁实现。未实现通配符、Drain、持久化、跨进程传输或自动重试；关键可靠事件请使用独立持久化设施（如事务 Outbox + 外部 MQ）。
+不做通配符、持久化、跨进程传输、自动重试，也没有 Close：进程退出时未处理消息丢弃。关键可靠事件请使用事务 Outbox + 外部 MQ。

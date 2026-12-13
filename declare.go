@@ -6,38 +6,47 @@ import (
 	"sync"
 )
 
+const MaxSubjectLength = 255
+
+// Delivery mode of a subject. It is fixed when the subject is declared.
+type kind string
+
 const (
-	MaxSubjectLength = 255
-	MaxQueueLength   = 128
+	kindBroadcast kind = "Topic"
+	kindQueue     kind = "Queue"
 )
 
-// declaration records what a subject was declared as. reflect.Type values are
-// comparable, so two declarations are identical iff kind and types match.
-type declaration struct {
-	kind      string
-	req, resp reflect.Type
+type snapshotter interface{ snapshot() TopicStats }
+
+// entry is the process-wide record of a declared subject: its mode, payload
+// type, and the single state shared by every declaration of that subject.
+type entry struct {
+	kind  kind
+	typ   reflect.Type
+	state snapshotter
 }
 
-func (d declaration) String() string {
-	if d.kind == "Endpoint" {
-		return fmt.Sprintf("Endpoint[%v, %v]", d.req, d.resp)
-	}
-	return fmt.Sprintf("Topic[%v]", d.req)
-}
-
-var declared sync.Map // subject -> declaration
-
-// declare binds subject to a single kind and payload type for the whole process.
-// Re-declaring the same subject identically is allowed; a conflicting
-// declaration panics, so mismatches surface at program start-up.
-func declare(subject string, d declaration) {
+// declare binds subject to one mode and one payload type for the whole
+// process and returns the shared state. Re-declaring identically returns the
+// existing state; a conflicting declaration panics, so mismatches surface at
+// program start-up.
+func declare[T any, S snapshotter](subject string, k kind, fresh S) S {
 	if !validSubject(subject) {
 		panic(fmt.Sprintf("msgbus: invalid subject %q", subject))
 	}
-	if prev, loaded := declared.LoadOrStore(subject, d); loaded && prev.(declaration) != d {
-		panic(fmt.Sprintf("msgbus: subject %q already declared as %v, cannot redeclare as %v", subject, prev, d))
+	typ := reflect.TypeFor[T]()
+	actual, loaded := registry.LoadOrStore(subject, entry{kind: k, typ: typ, state: fresh})
+	if !loaded {
+		return fresh
 	}
+	prev := actual.(entry)
+	if prev.kind != k || prev.typ != typ {
+		panic(fmt.Sprintf("msgbus: subject %q already declared as %s[%v], cannot redeclare as %s[%v]", subject, prev.kind, prev.typ, k, typ))
+	}
+	return prev.state.(S)
 }
+
+var registry sync.Map // subject -> entry
 
 // validSubject accepts dot-separated ASCII tokens of [A-Za-z0-9_-]. No wildcards.
 func validSubject(s string) bool {
@@ -60,19 +69,6 @@ func validSubject(s string) bool {
 		prevDot = false
 	}
 	return !prevDot
-}
-
-// validQueue accepts 1..MaxQueueLength characters of [A-Za-z0-9_.-].
-func validQueue(s string) bool {
-	if len(s) == 0 || len(s) > MaxQueueLength {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if !tokenChar(s[i]) && s[i] != '.' {
-			return false
-		}
-	}
-	return true
 }
 
 func tokenChar(c byte) bool {

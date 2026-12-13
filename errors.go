@@ -1,16 +1,13 @@
-// Package msgbus is a strongly-typed, non-durable, in-process message bus
-// for modular monoliths. Subjects and payload types are bound once by
-// declaring a Topic or Endpoint; every call site is then checked by the compiler.
+// Package msgbus is a strongly-typed, non-durable, in-process, fully
+// asynchronous message bus for modular monoliths. It is a process-wide
+// singleton: declare a broadcast Topic or a work Queue once, then call
+// Publish, Subscribe and Subscription.Unsubscribe directly on it. A subject is
+// either a Topic or a Queue, never both.
 package msgbus
 
 import "errors"
 
 var (
-	ErrClosed         = errors.New("msgbus: closed")
-	ErrNoResponders   = errors.New("msgbus: no responders")
-	ErrOverloaded     = errors.New("msgbus: resource limit reached")
-	ErrInvalidSubject = errors.New("msgbus: invalid subject (zero-value Topic/Endpoint?)")
-	ErrInvalidQueue   = errors.New("msgbus: invalid queue")
+	ErrInvalidSubject = errors.New("msgbus: invalid subject (zero-value Topic/Queue?)")
 	ErrInvalidHandler = errors.New("msgbus: invalid handler")
-	ErrHandlerPanic   = errors.New("msgbus: handler panicked")
 )

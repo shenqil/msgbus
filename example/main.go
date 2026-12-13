@@ -2,99 +2,71 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
+	"sync"
 	"time"
 
 	"github.com/shenqil/msgbus"
 )
 
-// Contract declarations (in a real modular monolith, put these in a shared contracts/events package).
+// Contract declarations (in a real modular monolith, put these in a shared contracts package).
 var (
-	UserGet      = msgbus.NewEndpoint[UserGetRequest, UserGetResponse]("rpc.user.get.v1")
 	OrderCreated = msgbus.NewTopic[OrderCreatedEvent]("event.order.created.v1")
+	EmailSend    = msgbus.NewQueue[SendEmailTask]("task.email.send.v1")
 )
-
-var ErrUserNotFound = errors.New("user not found")
-
-type UserGetRequest struct {
-	ID int64
-}
-
-type UserGetResponse struct {
-	ID   int64
-	Name string
-}
 
 type OrderCreatedEvent struct {
 	OrderID int64
 	UserID  int64
 }
 
-func registerUserModule(ctx context.Context, b *msgbus.Bus) (*msgbus.Subscription, error) {
-	return UserGet.Serve(ctx, b, func(ctx context.Context, req UserGetRequest) (UserGetResponse, error) {
-		if req.ID <= 0 {
-			return UserGetResponse{}, ErrUserNotFound
-		}
-		return UserGetResponse{ID: req.ID, Name: fmt.Sprintf("user-%d", req.ID)}, nil
-	})
+type SendEmailTask struct {
+	To string
 }
 
 func main() {
-	if e := run(); e != nil {
-		log.Fatal(e)
-	}
-}
-
-func run() error {
-	b, e := msgbus.New(msgbus.Options{
-		OnPanic: func(p msgbus.PanicInfo) {
-			log.Printf("panic subject=%s queue=%s err=%v\n%s", p.Subject, p.Queue, p.Value, p.Stack)
-		},
+	msgbus.SetOnPanic(func(p msgbus.PanicInfo) {
+		log.Printf("panic subject=%s err=%v\n%s", p.Subject, p.Value, p.Stack)
 	})
-	if e != nil {
-		return e
-	}
-	defer func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		if e := b.Close(ctx); e != nil {
-			log.Print(e)
+
+	var wg sync.WaitGroup
+
+	// Broadcast: every subscriber gets every event, each at its own pace.
+	wg.Add(2 * 3)
+	for _, name := range []string{"billing", "audit"} {
+		sub, err := OrderCreated.Subscribe(func(_ context.Context, e OrderCreatedEvent) {
+			defer wg.Done()
+			fmt.Printf("[%s] order=%d user=%d\n", name, e.OrderID, e.UserID)
+		})
+		if err != nil {
+			log.Fatal(err)
 		}
-	}()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-
-	if _, e = registerUserModule(ctx, b); e != nil {
-		return e
+		defer sub.Unsubscribe()
 	}
 
-	eventCh := make(chan OrderCreatedEvent, 1)
-	if _, e = OrderCreated.Subscribe(ctx, b, func(_ context.Context, evt OrderCreatedEvent) {
-		eventCh <- evt
-	}); e != nil {
-		return e
+	// Queue: each task is handled by exactly one worker (a random idle one).
+	wg.Add(3)
+	for i := 1; i <= 2; i++ {
+		sub, err := EmailSend.Subscribe(func(_ context.Context, task SendEmailTask) {
+			defer wg.Done()
+			time.Sleep(10 * time.Millisecond)
+			fmt.Printf("[worker-%d] send mail to %s\n", i, task.To)
+		})
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer sub.Unsubscribe()
 	}
 
-	user, e := UserGet.Call(ctx, b, UserGetRequest{ID: 1001})
-	if e != nil {
-		return e
-	}
-	fmt.Printf("RPC: %+v\n", user)
-
-	if e = OrderCreated.Publish(ctx, b, OrderCreatedEvent{OrderID: 10001, UserID: user.ID}); e != nil {
-		return e
+	// Publish returns immediately; nothing below waits for a handler.
+	for i := int64(1); i <= 3; i++ {
+		_ = OrderCreated.Publish(OrderCreatedEvent{OrderID: 10000 + i, UserID: 1001})
+		_ = EmailSend.Publish(SendEmailTask{To: fmt.Sprintf("user%d@example.com", i)})
 	}
 
-	select {
-	case evt := <-eventCh:
-		fmt.Printf("EVENT: %+v\n", evt)
-	case <-ctx.Done():
-		return ctx.Err()
+	wg.Wait()
+	for _, st := range msgbus.Stats() {
+		fmt.Printf("stats: %+v\n", st)
 	}
-
-	fmt.Printf("Stats: %+v\n", b.Stats())
-	return nil
 }
