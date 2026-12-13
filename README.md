@@ -5,12 +5,12 @@
 A small, strongly typed, fully asynchronous in-process message bus for Go. It uses only the standard library and is meant for decoupling modules inside one process (a modular monolith).
 
 - **`Publish` returns immediately.** It never waits for a handler.
-- **Two delivery modes, fixed per subject.** A subject is either a broadcast `Topic` or a work `Queue`, never both.
+- **Three modes, fixed per subject.** A subject is a broadcast `Topic`, a work `Queue` or a request/response `Endpoint`, never more than one.
 - **Subscribers never block each other.** Each one has its own queue and its own goroutine.
 - **Topics never block each other.** Each topic has its own lock. There is no global state on the publish path.
-- **Optional queue length.** `maxLen = 0` means unlimited and nothing is dropped. `maxLen > 0` drops new messages once that many are waiting.
+- **Optional queue length.** `maxLen = 0` means unlimited and nothing is dropped. `maxLen > 0` drops new messages once that many are waiting (an `Endpoint` returns `ErrOverloaded` instead).
 - **Type-safe.** Payload types are bound at declaration time and checked by the compiler.
-- **No allocations per message** in steady state.
+- **No allocations per message** for `Topic` and `Queue` in steady state.
 - **Not durable.** Everything is in memory and is lost when the process exits.
 
 ## Install
@@ -63,13 +63,16 @@ A complete example with both modes is in [example/main.go](example/main.go).
 
 The bus is a process-wide singleton. There is no `Bus` object to construct or inject, and no `Close`. Declare a subject once, then call methods on the returned handle from anywhere.
 
-| | Topic (broadcast) | Queue (work queue) |
-| --- | --- | --- |
-| Declare | `NewTopic[T](subject, maxLen)` | `NewQueue[T](subject, maxLen)` |
-| Who receives a message | Every subscriber | Exactly one consumer |
-| Where messages wait | In each subscriber's own queue | In one shared queue |
-| Concurrency | One message at a time per subscriber | One per consumer; add consumers for more |
-| `maxLen` applies to | Each subscriber separately | The whole queue |
+| | Topic (broadcast) | Queue (work queue) | Endpoint (request/response) |
+| --- | --- | --- | --- |
+| Declare | `NewTopic[T](subject, maxLen)` | `NewQueue[T](subject, maxLen)` | `NewEndpoint[Req, Resp](subject, maxLen)` |
+| Send | `Publish(v)` | `Publish(v)` | `Call(ctx, req)` / `CallAsync(ctx, req)` |
+| Receive | `Subscribe(h)` | `Subscribe(h)` | `Serve(h)`, `h` returns `(Resp, error)` |
+| Who handles a message | Every subscriber | Exactly one consumer | Exactly one server |
+| Where messages wait | In each subscriber's own queue | In one shared queue | In one shared queue |
+| Concurrency | One message at a time per subscriber | One per consumer | One per server |
+| `maxLen` applies to | Each subscriber separately | The whole queue | The whole queue |
+| Nobody to handle it | Discarded | Discarded | The caller gets an error at once |
 
 Declaring the same subject again with the same mode, payload type and `maxLen` returns the same topic. Any mismatch panics at start-up, so conflicts surface immediately instead of at run time.
 
@@ -121,12 +124,50 @@ _ = SendEmail.Publish(SendEmailTask{To: "a@example.com"})
 
 Each message goes to a random idle consumer. If every consumer is busy, the message waits in the queue and the first consumer to become idle takes it, oldest first. The number of consumers is the concurrency.
 
+### Request/response (Endpoint)
+
+```go
+var UserGet = msgbus.NewEndpoint[GetReq, GetResp]("rpc.user.get.v1", 1000)
+
+sub, err := UserGet.Serve(func(ctx context.Context, r GetReq) (GetResp, error) {
+	return GetResp{Name: lookup(r.ID)}, nil
+})
+if err != nil {
+	return err
+}
+defer sub.Unsubscribe()
+
+ctx, cancel := context.WithTimeout(ctx, time.Second)
+defer cancel()
+
+resp, err := UserGet.Call(ctx, GetReq{ID: 1})   // waits for the answer
+reply := UserGet.CallAsync(ctx, GetReq{ID: 2})  // returns at once
+resp, err = reply.Wait(ctx)                      // or <-reply.Done(), reply.Result()
+```
+
+Requests are scheduled like a Queue: a random idle server takes the request, or it waits for the first server to become idle. Each `Serve` call adds one unit of concurrency. Unlike a Queue, a request that cannot be served never disappears silently:
+
+| Situation | The caller gets |
+| --- | --- |
+| No server registered | `ErrNoResponders` |
+| All servers busy and `maxLen` requests already waiting | `ErrOverloaded` |
+| The last server leaves while requests wait | `ErrNoResponders` |
+| The handler panics | `ErrHandlerPanic` |
+| The handler returns an error | That error, unchanged (`errors.Is` works), and a zero `Resp` |
+| `ctx` ends | `ctx.Err()` |
+
+- The handler's `ctx` carries the caller's values and deadline, and is also canceled when the server unsubscribes.
+- `Reply.Wait(ctx)` only stops that wait. The call keeps going and the reply can be read again. If the result and `ctx.Done` are ready together, the result wins.
+- A request whose `ctx` ended while it was waiting is not executed. `Reply.Done()` does not close on its own when `ctx` expires, so bound the wait with `Call` or `Wait(ctx)`.
+- Delivery is at most once. If the caller gives up, the server may still have run the request.
+- There is no default timeout. Do not call an Endpoint from a cycle of handlers while all servers may be busy; that deadlocks until `ctx` ends.
+
 ### Queue length
 
-`maxLen` is the second argument of `NewTopic` and `NewQueue`.
+`maxLen` is the second argument of `NewTopic`, `NewQueue` and `NewEndpoint`.
 
 - `0`: unlimited. Nothing is dropped. Memory grows if consumers fall behind.
-- `N > 0`: at most `N` messages wait. Further messages are dropped and counted in `Stats().Dropped`. `Publish` still returns `nil` and never blocks.
+- `N > 0`: at most `N` messages wait. Further messages are dropped and counted in `Stats().Dropped`. `Publish` still returns `nil` and never blocks. For an Endpoint, the extra call fails at once with `ErrOverloaded`.
 
 The limit counts waiting messages only, not the one being handled. An idle consumer always accepts a message, so `maxLen` limits only messages that have to wait.
 
@@ -156,7 +197,7 @@ for _, st := range msgbus.Stats() { // or OrderCreated.Stats()
 
 A handler panic is recovered, counted, and reported to the hook. The worker then continues with the next message.
 
-`Stats` reports per-topic counters (`Published`, `Handled`, `Dropped`, `Discarded`, `HandlerPanics`). For a Topic it also reports `Subscribers` and `Lags` (messages waiting per subscriber). For a Queue it reports `Members`, `Idle` and `Pending`. With `maxLen = 0`, watch `Lags` and `Pending`: steady growth means a handler is stuck or consumers cannot keep up.
+`Stats` reports per-topic counters (`Published`, `Handled`, `Dropped`, `Discarded`, `HandlerPanics`). For a Topic it also reports `Subscribers` and `Lags` (messages waiting per subscriber). For a Queue or Endpoint it reports `Members`, `Idle` and `Pending`. With `maxLen = 0`, watch `Lags` and `Pending`: steady growth means a handler is stuck or consumers cannot keep up.
 
 ## Delivery guarantees
 
@@ -179,6 +220,7 @@ Apple M4, `go test -run '^$' -bench=. -benchmem .`
 | `BenchmarkPublish` | One broadcast subscriber, includes handling | 56.6 ns/op | 0 allocs/op |
 | `BenchmarkPublishFanout8` | Eight broadcast subscribers, 4 KB payload | 871 ns/op | 0 allocs/op |
 | `BenchmarkQueuePublish` | Queue with four consumers | 166 ns/op | 0 allocs/op |
+| `BenchmarkCall` | Endpoint, one server, `Call` round trip | 635 ns/op | 7 allocs/op |
 
 The small `B/op` shown by the benchmarks is the amortized growth of the queue buffers. There is no per-message allocation.
 
@@ -189,7 +231,8 @@ Publishers on different topics do not contend with each other. Publishers on the
 - **A broadcast message is stored once per subscriber.** The value is copied into each subscriber's queue. Reference fields are still shared. Memory use grows with the number of subscribers, and with `maxLen > 0` it is bounded by subscribers × `maxLen`.
 - **`Publish` wakes idle broadcast subscribers on the caller's goroutine.** The cost grows with the number of idle subscribers: roughly 1 µs for 8 and about 10 µs for 256 on the machine above. Queues wake at most one consumer per message.
 - **No upper bound by default.** With `maxLen = 0`, a stuck handler makes its backlog grow without limit.
-- **No durability, wildcards, request/reply, or cross-process delivery.** For events that must not be lost, use a transactional outbox with an external message broker.
+- **An Endpoint call allocates.** About 7 allocations per call (the request, its reply channel, and the handler context). `Topic` and `Queue` do not.
+- **No durability, wildcards, streaming responses, or cross-process delivery.** For events that must not be lost, use a transactional outbox with an external message broker.
 
 ## Development
 
@@ -206,6 +249,7 @@ go test -run '^$' -bench=. -benchmem .
 msgbus/
 ├── topic.go         # Topic[T]: broadcast, one queue per subscriber, stats
 ├── queue.go         # Queue[T]: random idle assignment and the shared queue
+├── endpoint.go      # Endpoint[Req, Resp]: request/response on top of the queue
 ├── ring.go          # growable, shrinking ring buffer
 ├── subscription.go  # Subscription handle, panic hook
 ├── declare.go       # process-wide subject registry and validation

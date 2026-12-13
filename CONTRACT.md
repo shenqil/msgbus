@@ -2,22 +2,23 @@
 
 ## 范围
 
-纯 Go 进程内、非持久化、强类型、全异步的消息总线（`github.com/shenqil/msgbus`），进程级单例，面向模块化单体应用的业务解耦。没有 RPC、ACK、历史补发、自动重试、事务。没有 `Bus` 对象，也没有 `Close`：进程退出时所有未处理消息随之丢弃。
+纯 Go 进程内、非持久化、强类型、全异步的消息总线（`github.com/shenqil/msgbus`），进程级单例，面向模块化单体应用的业务解耦。没有 ACK、历史补发、自动重试、事务。没有 `Bus` 对象，也没有 `Close`：进程退出时所有未处理消息随之丢弃。
 
 ## 主题模式
 
-一个主题要么是广播，要么是队列，在声明时固定，不能混用。
+一个主题是广播、队列或请求/应答之一，在声明时固定，不能混用。
 
 | 声明 | 类型 | 语义 |
 | --- | --- | --- |
 | `NewTopic[T](subject, maxLen)` | `Topic[T]` | 广播：每个订阅者收到每条消息 |
 | `NewQueue[T](subject, maxLen)` | `Queue[T]` | 队列：每条消息只由 1 个订阅者处理 |
+| `NewEndpoint[Req, Resp](subject, maxLen)` | `Endpoint[Req, Resp]` | 请求/应答：每个请求只由 1 个服务者处理，并返回结果 |
 
-- 两个类型各自只有自己的方法，所以在广播主题上调用队列语义、或反过来，编译不通过。
-- 同一 subject 用另一种模式、另一种负载类型或另一个 `maxLen` 重复声明，在启动阶段 panic。完全一致的重复声明返回同一个主题。
+- 三个类型各自只有自己的方法，所以把一种模式的语义用在另一种模式上，编译不通过。
+- 同一 subject 用另一种模式、另一种负载类型（Endpoint 为 `Req` 或 `Resp`）或另一个 `maxLen` 重复声明，在启动阶段 panic。完全一致的重复声明返回同一个主题。
 - `maxLen` 为负数时 panic。
 - subject 必须是点分 ASCII token（`[A-Za-z0-9_-]`，非空，最长 255 字节）。
-- 零值 `Topic` / `Queue` 的所有操作返回 `ErrInvalidSubject`。
+- 零值 `Topic` / `Queue` / `Endpoint` 的所有操作返回 `ErrInvalidSubject`。
 - 负载按值传递；切片、map、指针字段浅拷贝共享，发布后与 Handler 内都必须视为只读。
 
 ## 对外方法
@@ -62,6 +63,23 @@
 - 没有消费者时，消息丢弃。最后一个消费者退订时，队列里仍在等待的消息一并丢弃。
 - 消费者退订时，若已被分配但尚未开始执行的消息，会重新分发给其他消费者；等待中的消息属于整个队列，不受影响。
 
+## 请求/应答（Endpoint）
+
+| 方法 | 说明 |
+| --- | --- |
+| `Serve(h) (*Subscription, error)` | 注册服务者，`h` 为 `func(ctx, Req) (Resp, error)`，多次调用即增加并发 |
+| `CallAsync(ctx, req) *Reply[Resp]` | 立即返回 |
+| `Call(ctx, req) (Resp, error)` | 等价于 `CallAsync(ctx, req).Wait(ctx)` |
+| `Reply.Done()` / `Result()` / `Wait(ctx)` | 取结果；`Wait` 只结束这次等待，不取消调用，结果与 `ctx` 同时就绪时返回结果 |
+
+- 调度与 Queue 相同：随机交给空闲的服务者，全忙则排队，`maxLen` 限制等待中的请求数。
+- 与 Queue 的区别是处理不了的请求不会静默丢弃，调用方立刻得到错误，不挂起：没有服务者、最后一个服务者退订时仍在排队的请求返回 `ErrNoResponders`；全忙且等待数已达 `maxLen` 返回 `ErrOverloaded`；Handler panic 返回 `ErrHandlerPanic`（同时计数并触发 `SetOnPanic`）。
+- Handler 返回的错误原样透传（`errors.Is` / `errors.As` 可用），此时 `Resp` 为零值。
+- Handler 的 `ctx` 继承调用方 `ctx` 的值、截止时间和取消，并在服务者退订时取消。服务者在执行中退订时，Handler 返回的错误（通常是 `context.Canceled`）原样交给调用方。
+- 排队期间调用方 `ctx` 已结束的请求不会被执行；`ctx` 到期时 `Reply.Done()` 不会自动关闭，限时请用 `Call` 或 `Wait(ctx)`。
+- 至多一次，不重试：调用方放弃后，服务者仍可能已经执行了请求。没有默认超时。调用环（Handler 同步调用自己所在的 Endpoint，或 A 调 B、B 又调 A）在服务者都忙时会死锁到 `ctx` 结束。
+- 统计：`Published` 是走到入队判定的调用数，`Handled` 包含因调用方已放弃而被跳过的请求，`Dropped` 是 `ErrOverloaded` 的次数，`Discarded` 是 `ErrNoResponders` 的次数。
+
 ## 主题隔离
 
 - 每个主题有自己的互斥锁和队列，主题之间没有共享锁或队列。一个主题的 Handler 阻塞，不影响其他主题。
@@ -75,10 +93,10 @@
 
 ## 统计
 
-`TopicStats` 的通用字段：`Subject`、`Kind`（`"Topic"` 或 `"Queue"`）、`MaxLen`、`Published`、`Handled`、`Dropped`（队列满被拒绝）、`Discarded`（无订阅者或退订而丢弃）、`HandlerPanics`。
+`TopicStats` 的通用字段：`Subject`、`Kind`（`"Topic"`、`"Queue"` 或 `"Endpoint"`）、`MaxLen`、`Published`、`Handled`、`Dropped`（队列满被拒绝）、`Discarded`（无订阅者或退订而丢弃）、`HandlerPanics`。
 
 - Topic：`Subscribers`、每个订阅者的积压 `Lags`。
-- Queue：`Members`、`Idle`、等待中的 `Pending`。
+- Queue 和 Endpoint：`Members`、`Idle`、等待中的 `Pending`。
 
 各字段独立读取，是近似时刻视图。
 
