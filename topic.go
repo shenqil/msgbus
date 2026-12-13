@@ -2,6 +2,7 @@ package msgbus
 
 import (
 	"context"
+	"reflect"
 	"sort"
 	"sync"
 )
@@ -39,7 +40,8 @@ type Topic[T any] struct{ st *topicState[T] }
 // subject is invalid, maxLen is negative, or the subject was already declared
 // as a Queue or with a different payload type or maxLen.
 func NewTopic[T any](subject string, maxLen int) Topic[T] {
-	return Topic[T]{st: declare[T](subject, kindBroadcast, maxLen, &topicState[T]{subject: subject, maxLen: maxLen})}
+	typ := reflect.TypeFor[T]()
+	return Topic[T]{st: declare(subject, kindBroadcast, typ, describe(kindBroadcast, typ), maxLen, &topicState[T]{subject: subject, maxLen: maxLen})}
 }
 
 // Subject returns the declared subject.
@@ -178,11 +180,11 @@ func (b *bsub[T]) run() {
 	}
 }
 
-// TopicStats is a point-in-time view of one Topic or Queue. Counters are read
+// TopicStats is a point-in-time view of one Topic, Queue or Endpoint. Counters are read
 // individually, so cross-field equations may be off by in-flight operations.
 type TopicStats struct {
 	Subject       string
-	Kind          string // "Topic" (broadcast) or "Queue"
+	Kind          string // "Topic" (broadcast), "Queue" or "Endpoint"
 	MaxLen        int    // declared queue limit; 0 = unlimited
 	Published     uint64 // accepted by Publish
 	Handled       uint64 // handler invocations finished (including panicked ones)
@@ -194,7 +196,7 @@ type TopicStats struct {
 	Subscribers int   // broadcast subscribers
 	Lags        []int // messages waiting per subscriber
 
-	// Queue only.
+	// Queue and Endpoint only.
 	Members int // consumers
 	Idle    int // consumers waiting for work
 	Pending int // messages waiting for an idle consumer
@@ -220,7 +222,7 @@ func (s *topicState[T]) snapshot() TopicStats {
 	return st
 }
 
-// Stats returns a snapshot of every declared Topic and Queue, sorted by subject.
+// Stats returns a snapshot of every declared Topic, Queue and Endpoint, sorted by subject.
 func Stats() []TopicStats {
 	var out []TopicStats
 	registry.Range(func(_, v any) bool {

@@ -3,6 +3,7 @@ package msgbus
 import (
 	"context"
 	"math/rand/v2"
+	"reflect"
 	"sync"
 )
 
@@ -40,7 +41,8 @@ type Queue[T any] struct{ st *queueState[T] }
 // invalid, maxLen is negative, or the subject was already declared as a Topic
 // or with a different payload type or maxLen.
 func NewQueue[T any](subject string, maxLen int) Queue[T] {
-	return Queue[T]{st: declare[T](subject, kindQueue, maxLen, &queueState[T]{subject: subject, maxLen: maxLen})}
+	typ := reflect.TypeFor[T]()
+	return Queue[T]{st: declare(subject, kindQueue, typ, describe(kindQueue, typ), maxLen, &queueState[T]{subject: subject, kind: kindQueue, maxLen: maxLen})}
 }
 
 // Subject returns the declared subject.
@@ -80,12 +82,19 @@ func (q Queue[T]) Stats() TopicStats {
 	return q.st.snapshot()
 }
 
-// queueState is the whole state of one queue; mu is shared with no other topic
-// and is never held while a handler runs.
+// queueState is the whole state of one queue (also used by Endpoint, whose
+// items are RPC calls); mu is shared with no other topic and is never held
+// while a handler runs.
 type queueState[T any] struct {
 	counters
 	subject string
+	kind    kind
 	maxLen  int // limit on waiting messages; 0 = unlimited
+
+	// reject, if set, is told about every item the queue refuses or throws
+	// away without running it, so an Endpoint can fail the waiting caller.
+	// It is always called outside mu.
+	reject func(T, error)
 
 	mu      sync.Mutex
 	pending ring[T] // messages waiting for an idle member
@@ -105,18 +114,26 @@ type member[T any] struct {
 	wake    chan struct{}
 }
 
+func (s *queueState[T]) rejectItem(v T, err error) {
+	if s.reject != nil {
+		s.reject(v, err)
+	}
+}
+
 func (s *queueState[T]) publish(v T) {
 	s.published.Add(1)
 	s.mu.Lock()
 	if len(s.members) == 0 {
 		s.mu.Unlock()
 		s.discarded.Add(1)
+		s.rejectItem(v, ErrNoResponders)
 		return
 	}
 	ok := s.dispatchLocked(v)
 	s.mu.Unlock()
 	if !ok {
 		s.dropped.Add(1)
+		s.rejectItem(v, ErrOverloaded)
 	}
 }
 
@@ -165,13 +182,25 @@ func (s *queueState[T]) unsubscribe(m *member[T]) {
 		m.idle = false
 	}
 	var lost, dropped uint64
+	var refused []T // items to reject with ErrNoResponders
+	var overflow *T // item to reject with ErrOverloaded
 	switch {
 	case len(s.members) == 0:
 		// Last consumer gone: nobody is left to take what is waiting.
 		lost = uint64(s.pending.n)
+		if s.reject != nil {
+			for s.pending.n > 0 {
+				refused = append(refused, s.pending.pop())
+			}
+			if m.has {
+				refused = append(refused, m.slot)
+			}
+		}
 		if m.has {
 			lost++
 		}
+		var zero T
+		m.slot, m.has = zero, false
 		s.pending = ring[T]{}
 	case m.has:
 		// Handed a message but not yet started it: give it to someone else.
@@ -180,11 +209,18 @@ func (s *queueState[T]) unsubscribe(m *member[T]) {
 		m.slot, m.has = zero, false
 		if !s.dispatchLocked(v) {
 			dropped++
+			overflow = &v
 		}
 	}
 	s.mu.Unlock()
 	s.discarded.Add(lost)
 	s.dropped.Add(dropped)
+	for _, v := range refused {
+		s.rejectItem(v, ErrNoResponders)
+	}
+	if overflow != nil {
+		s.rejectItem(*overflow, ErrOverloaded)
+	}
 	m.cancel()
 }
 
@@ -223,7 +259,7 @@ func (m *member[T]) run() {
 func (s *queueState[T]) snapshot() TopicStats {
 	st := TopicStats{
 		Subject:       s.subject,
-		Kind:          string(kindQueue),
+		Kind:          string(s.kind),
 		MaxLen:        s.maxLen,
 		Published:     s.published.Load(),
 		Handled:       s.handled.Load(),

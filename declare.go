@@ -14,15 +14,17 @@ type kind string
 const (
 	kindBroadcast kind = "Topic"
 	kindQueue     kind = "Queue"
+	kindEndpoint  kind = "Endpoint"
 )
 
 type snapshotter interface{ snapshot() TopicStats }
 
 // entry is the process-wide record of a declared subject: its mode, payload
-// type, queue limit, and the single state shared by every declaration of it.
+// type(s), queue limit, and the single state shared by every declaration of it.
 type entry struct {
 	kind   kind
-	typ    reflect.Type
+	typ    reflect.Type // identifies the payload type(s); compared on redeclaration
+	desc   string       // human-readable form of kind and types, for panics
 	maxLen int
 	state  snapshotter
 }
@@ -41,20 +43,21 @@ func checkDeclaration(subject string, maxLen int) {
 // the whole process and returns the shared state. Re-declaring identically
 // returns the existing state; a conflicting declaration panics, so mismatches
 // surface at program start-up.
-func declare[T any, S snapshotter](subject string, k kind, maxLen int, fresh S) S {
+func declare[S snapshotter](subject string, k kind, typ reflect.Type, desc string, maxLen int, fresh S) S {
 	checkDeclaration(subject, maxLen)
-	typ := reflect.TypeFor[T]()
-	actual, loaded := registry.LoadOrStore(subject, entry{kind: k, typ: typ, maxLen: maxLen, state: fresh})
+	actual, loaded := registry.LoadOrStore(subject, entry{kind: k, typ: typ, desc: desc, maxLen: maxLen, state: fresh})
 	if !loaded {
 		return fresh
 	}
 	prev := actual.(entry)
 	if prev.kind != k || prev.typ != typ || prev.maxLen != maxLen {
-		panic(fmt.Sprintf("msgbus: subject %q already declared as %s[%v] maxLen=%d, cannot redeclare as %s[%v] maxLen=%d",
-			subject, prev.kind, prev.typ, prev.maxLen, k, typ, maxLen))
+		panic(fmt.Sprintf("msgbus: subject %q already declared as %s maxLen=%d, cannot redeclare as %s maxLen=%d",
+			subject, prev.desc, prev.maxLen, desc, maxLen))
 	}
 	return prev.state.(S)
 }
+
+func describe(k kind, t reflect.Type) string { return fmt.Sprintf("%s[%v]", k, t) }
 
 var registry sync.Map // subject -> entry
 
