@@ -1,40 +1,92 @@
 # msgbus
 
-纯 Go 进程内强类型消息总线（`github.com/shenqil/msgbus`），仅依赖标准库，面向模块化单体应用的**全异步解耦**。进程级单例，直接调用 `Publish` / `Subscribe` / `Unsubscribe`，不需要构造或注入 Bus。一个主题要么是广播（`NewTopic`），要么是队列（`NewQueue`），声明时固定，不能混用。
+**English** | [简体中文](README.zh.md)
 
-- **发布立即返回**：`Publish` 只把消息交给主题，不等待任何 Handler。
-- **不丢消息**：队列无上限，消费慢于生产时内存增长，而不是丢弃。
-- **广播按水位消费**：每个订阅者按自己的速度消费，慢订阅者不影响快订阅者；所有订阅者都消费过的消息才释放。
-- **队列按空闲分配**：随机交给空闲的消费者，全忙则存起来等第一个空闲者。
-- **主题完全独立**：每个主题有自己的锁和队列，互不阻塞。
-- 非持久化，进程退出即丢弃，没有 RPC。
+A small, strongly typed, fully asynchronous in-process message bus for Go. It uses only the standard library and is meant for decoupling modules inside one process (a modular monolith).
 
-## 安装与验证
+- **`Publish` returns immediately.** It never waits for a handler.
+- **Two delivery modes, fixed per subject.** A subject is either a broadcast `Topic` or a work `Queue`, never both.
+- **Subscribers never block each other.** Each one has its own queue and its own goroutine.
+- **Topics never block each other.** Each topic has its own lock. There is no global state on the publish path.
+- **Optional queue length.** `maxLen = 0` means unlimited and nothing is dropped. `maxLen > 0` drops new messages once that many are waiting.
+- **Type-safe.** Payload types are bound at declaration time and checked by the compiler.
+- **No allocations per message** in steady state.
+- **Not durable.** Everything is in memory and is lost when the process exits.
 
-需要 Go 1.22+。
+## Install
+
+Requires Go 1.22 or later.
 
 ```bash
 go get github.com/shenqil/msgbus
-go vet ./...
-go test -race ./...
-go run ./example
-go test -run '^$' -bench=. -benchmem .
 ```
 
-## 使用
-
-先在契约包里声明主题，业务模块之间只依赖契约包。同名 subject 若被声明成不同类型，或同时声明为广播和队列，启动阶段即 panic。
+## Quick start
 
 ```go
-type OrderCreatedEvent struct {
-	OrderID int64
-	UserID  int64
-}
+package main
 
-var OrderCreated = msgbus.NewTopic[OrderCreatedEvent]("event.order.created.v1")
+import (
+	"context"
+	"fmt"
+	"sync"
+
+	"github.com/shenqil/msgbus"
+)
+
+type OrderCreated struct{ ID int64 }
+
+// Declare once, typically in a shared contracts package.
+var Orders = msgbus.NewTopic[OrderCreated]("event.order.created.v1", 0)
+
+func main() {
+	var wg sync.WaitGroup
+	wg.Add(1)
+
+	sub, err := Orders.Subscribe(func(ctx context.Context, e OrderCreated) {
+		defer wg.Done()
+		fmt.Println("order", e.ID)
+	})
+	if err != nil {
+		panic(err)
+	}
+	defer sub.Unsubscribe()
+
+	_ = Orders.Publish(OrderCreated{ID: 1}) // returns immediately
+	wg.Wait()
+}
 ```
 
-### 广播（`NewTopic`）
+A complete example with both modes is in [example/main.go](example/main.go).
+
+## Concepts
+
+The bus is a process-wide singleton. There is no `Bus` object to construct or inject, and no `Close`. Declare a subject once, then call methods on the returned handle from anywhere.
+
+| | Topic (broadcast) | Queue (work queue) |
+| --- | --- | --- |
+| Declare | `NewTopic[T](subject, maxLen)` | `NewQueue[T](subject, maxLen)` |
+| Who receives a message | Every subscriber | Exactly one consumer |
+| Where messages wait | In each subscriber's own queue | In one shared queue |
+| Concurrency | One message at a time per subscriber | One per consumer; add consumers for more |
+| `maxLen` applies to | Each subscriber separately | The whole queue |
+
+Declaring the same subject again with the same mode, payload type and `maxLen` returns the same topic. Any mismatch panics at start-up, so conflicts surface immediately instead of at run time.
+
+## Usage
+
+### Declare
+
+Put declarations in a package that every module can import.
+
+```go
+var OrderCreated = msgbus.NewTopic[OrderCreatedEvent]("event.order.created.v1", 0)
+var SendEmail    = msgbus.NewQueue[SendEmailTask]("task.email.send.v1", 1000)
+```
+
+A subject is dot-separated ASCII tokens made of `[A-Za-z0-9_-]`, up to 255 bytes, with no wildcards. A zero-value `Topic` or `Queue` returns `ErrInvalidSubject` from every method.
+
+### Broadcast
 
 ```go
 sub, err := OrderCreated.Subscribe(func(ctx context.Context, e OrderCreatedEvent) {
@@ -48,86 +100,118 @@ defer sub.Unsubscribe()
 _ = OrderCreated.Publish(OrderCreatedEvent{OrderID: 10001, UserID: 1001})
 ```
 
-每个广播订阅者收到订阅之后发布的每条消息，单个订阅者内部串行、按发布顺序执行。
+Every subscriber receives every message published after it subscribed, one at a time and in publish order. Late subscribers get no history.
 
-例如 A 每秒处理 100 条，B 50 条，C 20 条，1 秒内发布 50 条：A 约 0.5 秒追平后空闲，B 刚好消费完，C 继续慢慢消费。日志只保留 C 还没取走的消息，C 取走后释放。
+Suppose subscriber A handles 100 messages per second, B handles 50 and C handles 20, and 50 messages are published in one second. A finishes after half a second, B finishes just in time, and C keeps working through its own backlog for another second and a half. The backlog lives only in C's queue, so A and B are unaffected. If `maxLen` is set, C drops its own new messages once its queue is full, while A and B still receive everything.
 
-### 队列（`NewQueue`）
+### Queue
 
 ```go
-var EmailSend = msgbus.NewQueue[SendEmailTask]("task.email.send.v1")
-
 for i := 0; i < 4; i++ {
-	_, err := EmailSend.Subscribe(func(ctx context.Context, t SendEmailTask) {
+	_, err := SendEmail.Subscribe(func(ctx context.Context, t SendEmailTask) {
 		send(t)
 	})
 	if err != nil {
 		return err
 	}
 }
-_ = EmailSend.Publish(SendEmailTask{To: "a@example.com"})
+
+_ = SendEmail.Publish(SendEmailTask{To: "a@example.com"})
 ```
 
-每条消息只交给 1 个消费者：随机选空闲的；全部繁忙则存入队列，由最先空闲的消费者取走。并行度等于消费者数。队列主题上没有广播，广播主题上也没有队列。
+Each message goes to a random idle consumer. If every consumer is busy, the message waits in the queue and the first consumer to become idle takes it, oldest first. The number of consumers is the concurrency.
 
-### 取消订阅与等待退出
+### Queue length
+
+`maxLen` is the second argument of `NewTopic` and `NewQueue`.
+
+- `0`: unlimited. Nothing is dropped. Memory grows if consumers fall behind.
+- `N > 0`: at most `N` messages wait. Further messages are dropped and counted in `Stats().Dropped`. `Publish` still returns `nil` and never blocks.
+
+The limit counts waiting messages only, not the one being handled. An idle consumer always accepts a message, so `maxLen` limits only messages that have to wait.
+
+### Unsubscribe
 
 ```go
-sub.Unsubscribe() // 幂等，不等待；未取走的广播积压被丢弃
-<-sub.Done()      // 需要确认 Worker 已退出时再等待
+sub.Unsubscribe() // idempotent, does not wait
+<-sub.Done()      // wait until the worker has exited, if you need to
 ```
 
-Handler 的 `ctx` 在 `Unsubscribe` 时取消。Handler 可以取消自身订阅，但不得等待自身的 `Done()`。
+`Unsubscribe` discards that subscriber's waiting messages and cancels the `ctx` passed to its handler. A handler may unsubscribe itself, but it must not wait on its own `Done()`.
 
-### Panic 与监控
+When the last consumer of a queue leaves, messages still waiting in the queue are discarded. If a consumer leaves after a message was assigned to it but before it started, the message is handed to another consumer.
+
+### Panics and monitoring
 
 ```go
 msgbus.SetOnPanic(func(p msgbus.PanicInfo) {
 	log.Printf("panic subject=%s err=%v\n%s", p.Subject, p.Value, p.Stack)
 })
 
-for _, st := range msgbus.Stats() { // 或 OrderCreated.Stats()
-	log.Printf("%s kind=%s lags=%v pending=%d", st.Subject, st.Kind, st.Lags, st.Pending)
+for _, st := range msgbus.Stats() { // or OrderCreated.Stats()
+	log.Printf("%s kind=%s lags=%v pending=%d dropped=%d",
+		st.Subject, st.Kind, st.Lags, st.Pending, st.Dropped)
 }
 ```
 
-Handler panic 会被恢复，Worker 继续处理后续消息。因为不设上限，请监控广播的 `Lags` 和队列的 `Pending`，发现持续增长说明有 Handler 卡住或消费能力不足。
+A handler panic is recovered, counted, and reported to the hook. The worker then continues with the next message.
 
-完整示例见 [example/main.go](example/main.go)，行为细节见 [CONTRACT.md](CONTRACT.md)，设计图见 [DESIGN.md](DESIGN.md)。
+`Stats` reports per-topic counters (`Published`, `Handled`, `Dropped`, `Discarded`, `HandlerPanics`). For a Topic it also reports `Subscribers` and `Lags` (messages waiting per subscriber). For a Queue it reports `Members`, `Idle` and `Pending`. With `maxLen = 0`, watch `Lags` and `Pending`: steady growth means a handler is stuck or consumers cannot keep up.
 
-## 浅拷贝与只读约定
+## Delivery guarantees
 
-负载按值传递，不深拷贝切片、map、指针字段。调用方发布后不得原地修改，Handler 也必须视为只读。
+| | |
+| --- | --- |
+| Delivery | At most once. There are no acknowledgements and no retries. |
+| `Publish` returning `nil` | The message was accepted. It does not mean it was queued or processed. |
+| Ordering | Each subscriber (or consumer) handles its messages in publish order. There is no ordering across subscribers, and completion order across queue consumers is not guaranteed. |
+| No subscribers | The message is discarded and counted in `Discarded`. Nothing is buffered or replayed. |
+| Process exit | Everything not yet handled is lost. |
 
-## 压测
+Payloads are passed by value. Slices, maps and pointers inside a payload are shared, not copied, so treat them as read-only after `Publish`.
 
-环境：`darwin/arm64` / Apple M4，`go test -run '^$' -bench=. -benchmem -benchtime=1s .`
+## Performance
 
-| Benchmark | 场景 | 耗时 | 分配 |
+Apple M4, `go test -run '^$' -bench=. -benchmem .`
+
+| Benchmark | Scenario | Time | Allocations |
 | --- | --- | ---: | ---: |
-| `BenchmarkPublish` | 单广播订阅，含消费完成同步 | 56.9 ns/op | 0 allocs/op |
-| `BenchmarkPublishFanout8` | 8 个广播订阅，4KB 切片负载 | 859.4 ns/op | 0 allocs/op |
-| `BenchmarkQueuePublish` | 4 个消费者的队列 | 168.3 ns/op | 0 allocs/op |
+| `BenchmarkPublish` | One broadcast subscriber, includes handling | 56.6 ns/op | 0 allocs/op |
+| `BenchmarkPublishFanout8` | Eight broadcast subscribers, 4 KB payload | 871 ns/op | 0 allocs/op |
+| `BenchmarkQueuePublish` | Queue with four consumers | 166 ns/op | 0 allocs/op |
 
-`B/op` 为日志缓冲区扩容的摊销值，稳态下无逐消息分配。
+The small `B/op` shown by the benchmarks is the amortized growth of the queue buffers. There is no per-message allocation.
 
-## 目录结构
+Publishers on different topics do not contend with each other. Publishers on the same topic share that topic's lock.
+
+## Trade-offs
+
+- **A broadcast message is stored once per subscriber.** The value is copied into each subscriber's queue. Reference fields are still shared. Memory use grows with the number of subscribers, and with `maxLen > 0` it is bounded by subscribers × `maxLen`.
+- **`Publish` wakes idle broadcast subscribers on the caller's goroutine.** The cost grows with the number of idle subscribers: roughly 1 µs for 8 and about 10 µs for 256 on the machine above. Queues wake at most one consumer per message.
+- **No upper bound by default.** With `maxLen = 0`, a stuck handler makes its backlog grow without limit.
+- **No durability, wildcards, request/reply, or cross-process delivery.** For events that must not be lost, use a transactional outbox with an external message broker.
+
+## Development
+
+```bash
+go vet ./...
+go test -race ./...
+go run ./example
+go test -run '^$' -bench=. -benchmem .
+```
+
+## Project layout
 
 ```text
 msgbus/
-├── go.mod
-├── topic.go         # Topic[T] 广播：每主题日志与水位、统计
-├── queue.go         # Queue[T] 队列：随机空闲分配与待处理队列
-├── ring.go          # 可增长/收缩的环形队列
-├── subscription.go  # Subscription 句柄、Panic 钩子
-├── declare.go       # 全局 subject 登记（模式与类型）与校验
-├── errors.go        # 哨兵错误
-├── topic_test.go    # 单测、并发测试与 Benchmark
-├── example/main.go  # 可运行示例
-├── CONTRACT.md      # 行为契约
-└── DESIGN.md        # 设计示意图
+├── topic.go         # Topic[T]: broadcast, one queue per subscriber, stats
+├── queue.go         # Queue[T]: random idle assignment and the shared queue
+├── ring.go          # growable, shrinking ring buffer
+├── subscription.go  # Subscription handle, panic hook
+├── declare.go       # process-wide subject registry and validation
+├── errors.go        # sentinel errors
+├── topic_test.go    # unit, concurrency tests and benchmarks
+├── example/main.go  # runnable example
+├── CONTRACT.md      # behavior contract (Chinese)
+└── DESIGN.md        # design diagrams (Chinese)
 ```
-
-## 已知取舍
-
-不做通配符、持久化、跨进程传输、自动重试，也没有 Close：进程退出时未处理消息丢弃。关键可靠事件请使用事务 Outbox + 外部 MQ。
