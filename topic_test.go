@@ -639,6 +639,96 @@ func TestQueueMaxLenAllowsIdleHandoff(t *testing.T) {
 	}
 }
 
+// bareQueue builds a queueState with consumers that have no worker goroutine,
+// so a test can put it into an exact state (e.g. "assigned but not started")
+// and call unsubscribe without racing the scheduler.
+func bareQueue(maxLen, members int) (*queueState[int], []*member[int]) {
+	s := &queueState[int]{subject: "test.bare", maxLen: maxLen}
+	var ms []*member[int]
+	for i := 0; i < members; i++ {
+		m := &member[int]{t: s, handler: func(context.Context, int) {}, wake: make(chan struct{}, 1)}
+		m.init(s.subject, func() { s.unsubscribe(m) })
+		s.members = append(s.members, m)
+		ms = append(ms, m)
+	}
+	return s, ms
+}
+
+// A consumer leaves holding a message it was assigned but has not started.
+func TestQueueUnsubscribeReassignsAssignedMessage(t *testing.T) {
+	t.Run("full queue drops it", func(t *testing.T) {
+		s, ms := bareQueue(1, 2)
+		s.pending.push(1) // queue is at maxLen; ms[1] is busy
+		ms[0].slot, ms[0].has = 7, true
+		ms[0].Unsubscribe()
+		if st := s.snapshot(); st.Dropped != 1 || st.Discarded != 0 || st.Pending != 1 || st.Members != 1 {
+			t.Fatalf("unexpected stats %+v", st)
+		}
+		if ms[0].has {
+			t.Fatal("slot must be cleared")
+		}
+	})
+	t.Run("room in the queue keeps it", func(t *testing.T) {
+		s, ms := bareQueue(0, 2)
+		ms[0].slot, ms[0].has = 7, true
+		ms[0].Unsubscribe()
+		if st := s.snapshot(); st.Dropped != 0 || st.Pending != 1 {
+			t.Fatalf("unexpected stats %+v", st)
+		}
+		if v := s.pending.pop(); v != 7 {
+			t.Fatalf("got %d", v)
+		}
+	})
+	t.Run("an idle consumer takes it", func(t *testing.T) {
+		s, ms := bareQueue(1, 2)
+		ms[1].idle = true
+		s.idle = append(s.idle, ms[1])
+		ms[0].slot, ms[0].has = 7, true
+		ms[0].Unsubscribe()
+		if !ms[1].has || ms[1].slot != 7 || ms[1].idle || len(s.idle) != 0 {
+			t.Fatalf("message not handed to the idle consumer: %+v", ms[1])
+		}
+		select {
+		case <-ms[1].wake:
+		default:
+			t.Fatal("idle consumer was not woken")
+		}
+		if st := s.snapshot(); st.Dropped != 0 || st.Discarded != 0 || st.Pending != 0 {
+			t.Fatalf("unexpected stats %+v", st)
+		}
+	})
+	t.Run("the last consumer discards it with the queue", func(t *testing.T) {
+		s, ms := bareQueue(0, 1)
+		s.pending.push(1)
+		s.pending.push(2)
+		ms[0].slot, ms[0].has = 7, true
+		ms[0].Unsubscribe()
+		if st := s.snapshot(); st.Discarded != 3 || st.Pending != 0 || st.Members != 0 {
+			t.Fatalf("unexpected stats %+v", st)
+		}
+	})
+}
+
+// Without a hook (the default) a panicking handler must still be survivable.
+func TestPanicWithoutHook(t *testing.T) {
+	SetOnPanic(nil)
+	tp := NewTopic[int](subj("nohook"), 0)
+	got := make(chan int, 1)
+	var calls atomic.Int32
+	must(t)(tp.Subscribe(func(_ context.Context, v int) {
+		if calls.Add(1) == 1 {
+			panic("boom")
+		}
+		got <- v
+	}))
+	_ = tp.Publish(1)
+	_ = tp.Publish(2)
+	if v := take(t, got); v != 2 {
+		t.Fatalf("worker must survive a panic, got %d", v)
+	}
+	waitFor(t, "stats", func() bool { st := tp.Stats(); return st.HandlerPanics == 1 && st.Handled == 2 })
+}
+
 // A stalled topic does not delay another topic.
 func TestTopicsAreIndependent(t *testing.T) {
 	a := NewTopic[int](subj("isoA"), 0)
